@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v0.1.0 (defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Release (Windows x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ github.event.inputs.tag }}")) {
+            $tag = "${{ github.event.inputs.tag }}".Trim()
+          } else {
+            $match = Select-String -Path "Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $match) {
+              throw "Failed to parse package version from Cargo.toml"
+            }
+            $tag = "v$($match.Matches[0].Groups[1].Value)"
+          }
+          Write-Host "Resolved release tag: $tag"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $dist = "dist"
+          $stage = "release-stage"
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stage "scripts") | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stage "docs") | Out-Null
+
+          $exe = "target/release/llm-gateway.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found: $exe"
+          }
+
+          Copy-Item $exe (Join-Path $dist "llm-gateway-windows-x86_64.exe")
+          Copy-Item $exe (Join-Path $stage "llm-gateway.exe")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item "scripts/tun_watchdog_rollback.ps1" (Join-Path $stage "scripts/tun_watchdog_rollback.ps1")
+          Copy-Item "docs/CA_CERT_SETUP.md" (Join-Path $stage "docs/CA_CERT_SETUP.md")
+          Copy-Item "docs/TUN_DEBUGGING.md" (Join-Path $stage "docs/TUN_DEBUGGING.md")
+
+          $zipPath = Join-Path $dist "llm-gateway-windows-x86_64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+
+          $sumLines = @()
+          Get-ChildItem -Path $dist -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines += "$hash  $($_.Name)"
+          }
+          $sumLines | Out-File -FilePath (Join-Path $dist "SHA256SUMS.txt") -Encoding utf8
+          Get-ChildItem -Path $dist | Format-Table Name, Length -AutoSize
+          Get-Content (Join-Path $dist "SHA256SUMS.txt")
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*

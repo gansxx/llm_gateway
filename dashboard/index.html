@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLM Gateway Dashboard · LiteLLM-style Rust Proxy</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">⚡</div>
+        <div>
+          <div class="brand-title">LLM Gateway</div>
+          <div class="brand-sub">Rust · Passthrough &amp; Trace</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview">
+          <span class="nav-icon">📊</span>
+          <span>概览 Overview</span>
+        </button>
+        <button class="nav-item" data-view="sessions-logs">
+          <span class="nav-icon">💬</span>
+          <span>会话与日志 Logs</span>
+        </button>
+        <button class="nav-item" data-view="multi-agent">
+          <span class="nav-icon">🤖</span>
+          <span>多 Agent 追踪</span>
+        </button>
+        <button class="nav-item" data-view="providers">
+          <span class="nav-icon">🔀</span>
+          <span>模型与路由 Routes</span>
+        </button>
+        <button class="nav-item" data-view="skills">
+          <span class="nav-icon">🧩</span>
+          <span>技能挂载 Skills</span>
+        </button>
+        <button class="nav-item" data-view="playground">
+          <span class="nav-icon">🧪</span>
+          <span>对话与 API 测试</span>
+        </button>
+        <button class="nav-item" data-view="latency">
+          <span class="nav-icon">⏱️</span>
+          <span>延迟测试 &amp; 路由分析</span>
+        </button>
+        <button class="nav-item" data-view="tun-routing">
+          <span class="nav-icon">🛡️</span>
+          <span>本地 TUN 与路由策略</span>
+        </button>
+        <button class="nav-item" data-view="antigravity-pool">
+          <span class="nav-icon">🔄</span>
+          <span>Antigravity 账号池</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙️</span>
+          <span>网关设置 Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="health-pill" id="health-pill">
+          <span class="dot ok"></span>
+          <span id="health-text">SQLite Connected</span>
+        </div>
+        <div class="passthrough-badge" title="零密钥持久化透传：仅保存脱敏摘要与指纹">
+          🔒 Zero-Storage Passthrough
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">概览 Overview</h1>
+          <p id="page-subtitle" class="muted">实时监控 API 调用、Token 消耗、透传安全与多 Agent 归因</p>
+        </div>
+        <div class="topbar-actions">
+          <label class="toggle-chip">
+            <input type="checkbox" id="auto-refresh-toggle" checked />
+            <span>自动刷新 (5s)</span>
+          </label>
+          <select id="time-window-select" class="select-sm">
+            <option value="24" selected>最近 24 小时</option>
+            <option value="72">最近 3 天</option>
+            <option value="168">最近 7 天</option>
+            <option value="720">最近 30 天</option>
+          </select>
+          <button class="btn btn-secondary" id="refresh-now-btn">⟳ 刷新</button>
+        </div>
+      </header>
+
+      <!-- View 1: Overview -->
+      <section id="view-overview" class="view active">
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>请求与 Token 时序趋势</h3>
+              <span class="muted text-xs">按小时聚合</span>
+            </div>
+            <div id="timeseries-chart" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>模型调用分布 Top Models</h3>
+              <span class="muted text-xs">Requests &amp; Tokens</span>
+            </div>
+            <div id="top-models-list" class="dist-list"></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>Agent 活跃排行 Top Agents</h3>
+              <span class="muted text-xs">含共享 Key 独立归因</span>
+            </div>
+            <div id="top-agents-list" class="dist-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>快捷接入端点 Quick Endpoints</h3>
+              <span class="muted text-xs">OpenAI / Anthropic Compatible</span>
+            </div>
+            <div class="endpoint-box">
+              <div class="endpoint-row">
+                <span class="badge badge-blue">OpenAI Base</span>
+                <code id="ep-openai"></code>
+              </div>
+              <div class="endpoint-row">
+                <span class="badge badge-purple">Agent Scoped</span>
+                <code id="ep-agent"></code>
+              </div>
+              <div class="endpoint-row">
+                <span class="badge badge-teal">Session Scoped</span>
+                <code id="ep-session"></code>
+              </div>
+              <div class="endpoint-row">
+                <span class="badge badge-amber">Passthrough</span>
+                <code id="ep-passthrough"></code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>最近 API 调用 Recent Requests</h3>
+            <button class="btn btn-sm btn-secondary" onclick="switchView('sessions-logs', 'logs')">查看全部日志 →</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>Agent (来源)</th>
+                  <th>凭证指纹 / Hint</th>
+                  <th>模型</th>
+                  <th>模式</th>
+                  <th>状态</th>
+                  <th>耗时 / TTFT</th>
+                  <th>Tokens</th>
+                  <th>User / Assistant 摘要</th>
+                </tr>
+              </thead>
+              <tbody id="recent-logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Sessions & Logs -->
+      <section id="view-sessions-logs" class="view">
+        <div class="subtabs">
+          <button class="subtab active" data-subtab="sessions">💬 会话列表 Sessions</button>
+          <button class="subtab" data-subtab="logs">📜 原始请求日志 Request Logs</button>
+        </div>
+
+        <!-- Sessions Subview -->
+        <div id="subview-sessions" class="subview active">
+          <div class="filter-bar">
+            <input type="text" id="sess-filter-q" placeholder="搜索 Session ID / 标题 / 模型..." />
+            <input type="text" id="sess-filter-agent" placeholder="按 Agent ID 过滤" />
+            <input type="text" id="sess-filter-cred" placeholder="按 Credential Fingerprint 过滤" />
+            <button class="btn btn-primary" id="sess-search-btn">查询</button>
+            <button class="btn btn-secondary" id="sess-reset-btn">重置</button>
+            <button class="btn btn-secondary" id="sess-regroup-btn" title="根据最新 Antigravity 会话标识与多轮对话规则重新归类历史会话">🔄 重新归类会话</button>
+            <button class="btn btn-secondary" id="sess-recalc-cost-btn" title="按最新 Provider × Model 单价（含缓存输入/输出折扣）重算全部历史请求与会话总成本">♻️ 重算历史缓存成本</button>
+            <button class="btn btn-danger" id="sess-batch-delete-btn" disabled>🗑 删除选中会话 (0)</button>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:32px;"><input type="checkbox" id="sess-select-all" title="全选当前会话" /></th>
+                    <th>会话标题 / Session ID</th>
+                    <th>Agent</th>
+                    <th>凭证 Hint</th>
+                    <th>主模型</th>
+                    <th>轮次</th>
+                    <th>Tokens (In/Out)</th>
+                    <th>估算成本</th>
+                    <th>最近活跃</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Logs Subview -->
+        <div id="subview-logs" class="subview">
+          <div class="filter-bar">
+            <input type="text" id="log-filter-q" placeholder="关键字 (Prompt/Response/ID)..." />
+            <input type="text" id="log-filter-agent" placeholder="Agent ID" />
+            <input type="text" id="log-filter-cred" placeholder="Credential Fingerprint" />
+            <input type="text" id="log-filter-model" placeholder="模型" />
+            <select id="log-filter-status">
+              <option value="">全部状态</option>
+              <option value="success">Success</option>
+              <option value="error">Error</option>
+            </select>
+            <select id="log-filter-level">
+              <option value="">全部等级 (ALL)</option>
+              <option value="info">INFO+</option>
+              <option value="warn">WARN+ (4xx/5xx)</option>
+              <option value="error">ERROR (5xx/失败)</option>
+            </select>
+            <select id="log-filter-auth">
+              <option value="">全部认证</option>
+              <option value="passthrough">Passthrough</option>
+              <option value="env_var">Env Var</option>
+              <option value="stored_key">Stored Key</option>
+            </select>
+            <button class="btn btn-primary" id="log-search-btn">搜索</button>
+            <button class="btn btn-secondary" id="log-reset-btn">重置</button>
+            <button class="btn btn-secondary" id="log-export-btn">⬇ 导出 JSON</button>
+            <button class="btn btn-danger" id="log-batch-delete-btn" disabled>🗑 删除选中日志 (0)</button>
+            <button class="btn btn-danger" id="log-purge-range-btn">🕒 按时间段清理</button>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:32px;"><input type="checkbox" id="log-select-all" title="全选当前页日志" /></th>
+                    <th>时间</th>
+                    <th>Request / Session</th>
+                    <th>Agent (归因方式)</th>
+                    <th>凭证指纹 / Hint</th>
+                    <th>Provider / 模型</th>
+                    <th>状态</th>
+                    <th>耗时 / TTFT</th>
+                    <th>Tokens</th>
+                    <th>Prompt / Response</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-tbody"></tbody>
+              </table>
+            </div>
+            <div class="pagination-bar" id="logs-pagination"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Multi-Agent & Attribution -->
+      <section id="view-multi-agent" class="view">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>🔑 共享凭证多 Agent 归因矩阵 (Shared-Credential Attribution Matrix)</h3>
+              <p class="muted text-xs">当多个 Agent 使用同一 API Key (相同 credential_fingerprint) 调用同一模型时，按 Agent 精准拆分调用量、Token、延迟与成本</p>
+            </div>
+          </div>
+          <div id="credential-matrix-container" class="matrix-container"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>🤖 Agent 目录 (Registered &amp; Auto-Discovered)</h3>
+              <button class="btn btn-sm btn-primary" id="add-agent-btn">+ 注册 Agent</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Agent ID</th>
+                    <th>名称 / 角色</th>
+                    <th>类型</th>
+                    <th>调用 / 会话</th>
+                    <th>Tokens</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="agents-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>🔗 调用链 Trace Waterfall 查询</h3>
+            </div>
+            <div class="inline-form">
+              <input type="text" id="trace-search-input" placeholder="输入 Trace ID (例如 tr-xxxx)..." />
+              <button class="btn btn-primary" id="trace-search-btn">查看 Trace</button>
+            </div>
+            <div id="trace-result-box" class="trace-box muted">
+              点击任意请求日志中的 Trace ID，或输入 Trace ID 查看多 Agent 父子 Span 调用链。
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>🧪 多 Agent 接入代码生成器 (Integration Snippets)</h3>
+              <p class="muted text-xs">选择 Agent 标识与追踪参数，直接复制 OpenAI SDK / Anthropic / curl 透传代码</p>
+            </div>
+          </div>
+          <div class="snippet-controls">
+            <input type="text" id="snip-agent" value="planner-agent" placeholder="Agent ID" />
+            <input type="text" id="snip-session" value="sess-demo-001" placeholder="Session ID" />
+            <input type="text" id="snip-trace" value="trace-workflow-01" placeholder="Trace ID" />
+            <input type="text" id="snip-model" value="gpt-4o" placeholder="Model" />
+            <select id="snip-mode">
+              <option value="scoped">URL 隔离模式 (/a/:agent/v1) - 推荐</option>
+              <option value="header">Header 透传模式 (X-Agent-Id)</option>
+              <option value="anthropic">Anthropic 透传模式 (/passthrough/anthropic)</option>
+            </select>
+          </div>
+          <pre id="snippet-code" class="code-block"></pre>
+        </div>
+      </section>
+
+      <!-- View 4: Providers & Granular Model Pricing -->
+      <section id="view-providers" class="view">
+        <div class="subtabs">
+          <button class="subtab active" data-prov-subtab="pricing">💲 模型精细定价 (Provider × Model)</button>
+          <button class="subtab" data-prov-subtab="routes">🔀 上游路由 (Provider Routes)</button>
+        </div>
+
+        <div id="prov-subview-pricing" class="subview active">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>💲 Provider × Model 精细定价表</h3>
+                <p class="muted text-xs">成本结算严格优先按「Provider + 模型匹配 Pattern」查找单价（含缓存输入/输出单价），避免同一上游路由下不同型号模型混用同一错误价格；未命中时才回退路由单价</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-secondary" id="pricing-recalc-cost-btn" title="按当前模型定价（含缓存输入/输出折扣）重新核算历史日志与会话总成本">♻️ 重算历史成本</button>
+                <button class="btn btn-secondary" id="reset-model-pricing-btn">↺ 重置默认定价</button>
+                <button class="btn btn-secondary" id="batch-model-pricing-btn">📦 批量 JSON 更新</button>
+                <button class="btn btn-primary" id="add-model-pricing-btn">+ 新增模型定价</button>
+              </div>
+            </div>
+            <div class="filter-bar">
+              <select id="pricing-filter-provider" style="max-width:190px;">
+                <option value="">全部 Provider</option>
+                <option value="antigravity">antigravity</option>
+                <option value="google">google</option>
+                <option value="openai">openai</option>
+                <option value="anthropic">anthropic</option>
+                <option value="deepseek">deepseek</option>
+                <option value="*">* (全局通配)</option>
+              </select>
+              <input type="text" id="pricing-filter-q" placeholder="搜索模型 Pattern 或备注..." />
+              <button class="btn btn-secondary" id="pricing-filter-btn">查询</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th>模型匹配 Pattern</th>
+                    <th>优先级</th>
+                    <th>输入 ($/1M)</th>
+                    <th>输出 ($/1M)</th>
+                    <th>缓存输入 ($/1M)</th>
+                    <th>缓存输出 ($/1M)</th>
+                    <th>状态</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="model-pricing-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="prov-subview-routes" class="subview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🔀 模型路由与上游配置 (Provider Routes)</h3>
+                <p class="muted text-xs">按优先级顺序匹配 model_pattern；路由自带单价仅作为自定义路由无「Provider × Model」定价时的兜底</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-secondary" id="batch-pricing-btn">💲 批量更新路由兜底价</button>
+                <button class="btn btn-primary" id="add-provider-btn">+ 新增路由</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>优先级</th>
+                    <th>名称</th>
+                    <th>模型匹配 Pattern</th>
+                    <th>Provider 类型</th>
+                    <th>上游 Base URL</th>
+                    <th>认证模式</th>
+                    <th>兜底定价 ($/1M In/Out · 缓存 In/Out)</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="providers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4.2: Skills Mounting -->
+      <section id="view-skills" class="view">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>🧩 可复用 Skill 挂载中心 (Reusable Agent Skills)</h3>
+              <p class="muted text-xs">上传一份 Skill（支持 Markdown / JSON）后可挂载到任意一个或多个 Agent，代理请求会自动注入上下文；外部工具可通过 <code>POST /api/skills/upload</code> 与 <code>/help</code> 对接</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-secondary" id="skill-help-btn">📖 查看 /help API 说明</button>
+              <button class="btn btn-secondary" id="skill-upload-file-btn">📤 上传 SKILL.md 文件</button>
+              <button class="btn btn-primary" id="add-skill-btn">+ 新建 / 编辑 Skill</button>
+              <input type="file" id="skill-file-input" accept=".md,.txt,.json" class="hidden" />
+            </div>
+          </div>
+          <div class="filter-bar">
+            <input type="text" id="skill-filter-agent" placeholder="按挂载 Agent ID 过滤（留空查看全部）" />
+            <button class="btn btn-secondary" id="skill-filter-btn">查询</button>
+          </div>
+          <div id="skills-list-box"></div>
+        </div>
+
+        <div class="card hidden" id="skill-help-card">
+          <div class="card-header">
+            <h3>📖 网关 API 使用文档 (<code>GET /help</code>)</h3>
+            <div style="display:flex;gap:8px;">
+              <a class="btn btn-sm btn-secondary" href="/help" target="_blank">打开 /help (Markdown)</a>
+              <a class="btn btn-sm btn-secondary" href="/help?format=json" target="_blank">打开 /help?format=json</a>
+              <button class="btn btn-sm btn-secondary" onclick="document.getElementById('skill-help-card').classList.add('hidden')">收起</button>
+            </div>
+          </div>
+          <pre id="skill-help-content" class="code-block" style="max-height:420px;overflow:auto;white-space:pre-wrap;"></pre>
+        </div>
+      </section>
+
+      <!-- View 4.3: Internal Credential Playground & Gateway API Tester -->
+      <section id="view-playground" class="view">
+        <div class="subtabs">
+          <button class="subtab active" data-pg-subtab="chat">💬 内部凭证对话测试</button>
+          <button class="subtab" data-pg-subtab="api">🔌 网关基础 API 调试</button>
+        </div>
+
+        <div id="pg-subview-chat" class="subview active">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>🤖 使用路由/环境变量密钥发起对话测试</h3>
+              </div>
+              <form id="pg-chat-form" class="playground-form">
+                <label>选择 Provider 路由（自动读取服务端 stored_key 或 env_var）
+                  <select id="pg-route-select"></select>
+                </label>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                  <label>模型 Model
+                    <input type="text" id="pg-model" value="gpt-4o" required />
+                  </label>
+                  <label>归因 Agent ID（自动触发已挂载 Skill）
+                    <input type="text" id="pg-agent" value="playground-tester" />
+                  </label>
+                </div>
+                <label>临时覆盖密钥（可选，留空则使用路由密钥/环境变量，绝不落盘）
+                  <input type="password" id="pg-key-override" placeholder="sk-...（仅本次测试使用）" />
+                </label>
+                <label>System Prompt（可选）
+                  <textarea id="pg-system" rows="2" placeholder="可选的系统提示词..."></textarea>
+                </label>
+                <label>测试消息 Prompt
+                  <textarea id="pg-prompt" rows="4" required placeholder="输入测试对话内容，例如：请用一句话介绍自己">你好，请验证网关内部密钥对话链路并返回当前支持的能力。</textarea>
+                </label>
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                  <label class="toggle-chip" style="flex-direction:row;">
+                    <input type="checkbox" id="pg-inject-skills" checked />
+                    <span>注入当前 Agent 挂载的 Skills</span>
+                  </label>
+                  <button type="submit" class="btn btn-primary" id="pg-send-btn">🚀 发送测试对话</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>📨 对话响应与观测追踪</h3>
+              </div>
+              <div id="pg-chat-result" class="muted text-xs">在左侧配置模型和路由后点击「发送测试对话」。请求会自动走过网关代理解析、Skill 注入、Token/缓存成本计算与 SQLite 日志记录。</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pg-subview-api" class="subview">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>🔌 调用网关基础 API</h3>
+              </div>
+              <div class="tun-presets" style="margin-bottom:10px;">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('health')">GET /api/health</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('help')">GET /help?format=json</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('skills')">GET /api/skills</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('providers')">GET /api/providers</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('pricing')">POST /api/providers/pricing</button>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="applyGatewayApiPreset('tun')">GET /api/tun/status</button>
+              </div>
+              <div class="playground-form">
+                <div style="display:flex;gap:8px;">
+                  <select id="pg-api-method" style="max-width:110px;">
+                    <option value="GET">GET</option>
+                    <option value="POST">POST</option>
+                    <option value="PUT">PUT</option>
+                    <option value="PATCH">PATCH</option>
+                    <option value="DELETE">DELETE</option>
+                  </select>
+                  <input type="text" id="pg-api-path" value="/api/health" style="flex:1;" />
+                  <button type="button" class="btn btn-primary" id="pg-api-send-btn">▶ 发送请求</button>
+                </div>
+                <label>JSON Request Body（GET/DELETE 自动忽略）
+                  <textarea id="pg-api-body" rows="8" class="mono" placeholder='{"items": [...]}'></textarea>
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>📦 API 响应检查器</h3>
+                <span id="pg-api-status" class="badge badge-gray">待请求</span>
+              </div>
+              <div id="pg-api-result" class="muted text-xs">点击上方预设或自定义方法/路径发起 API 调用。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4.4: DevTools-Style Latency Test & Local Routing Profiler -->
+      <section id="view-latency" class="view">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>⏱️ 本机各阶段路由延迟探测器 (DevTools Network Profiler)</h3>
+              <p class="muted text-xs">像浏览器开发者工具一样拆解 SQLite、归因路由、TUN 查表、MITM 证书签发、DNS、代理链、TCP、TLS、TTFB 与响应体接收延迟，快速定位本机瓶颈</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-secondary" id="lat-clear-history-btn">🗑 清空探测历史</button>
+              <button type="button" class="btn btn-sm btn-primary" id="lat-run-btn">▶ 开始延迟测试</button>
+            </div>
+          </div>
+
+          <div id="lat-presets-bar" class="tun-presets" style="margin-bottom:10px;"></div>
+
+          <div class="lat-form-grid">
+            <label class="lat-field lat-field-wide">目标 URL (Target URL)
+              <input type="text" id="lat-target-url" value="http://127.0.0.1:4000/api/health" placeholder="https://api.openai.com/v1/models 或本地地址" />
+            </label>
+            <label class="lat-field">关联路由 (可选)
+              <select id="lat-route-select"></select>
+            </label>
+            <label class="lat-field">传输路径 (Transport)
+              <select id="lat-transport-mode">
+                <option value="auto" selected>auto (按 TUN 下一跳自动)</option>
+                <option value="direct">direct (强制直连)</option>
+                <option value="proxy_chain">proxy_chain (强制经本机代理)</option>
+                <option value="both">both (直连 vs 代理对比)</option>
+              </select>
+            </label>
+            <label class="lat-field">方法
+              <select id="lat-method">
+                <option value="HEAD" selected>HEAD</option>
+                <option value="GET">GET</option>
+                <option value="OPTIONS">OPTIONS</option>
+              </select>
+            </label>
+            <label class="lat-field">采样次数
+              <select id="lat-iterations">
+                <option value="1">1 次</option>
+                <option value="3" selected>3 次 (测抖动/缓存)</option>
+                <option value="5">5 次 (测 P95)</option>
+              </select>
+            </label>
+            <label class="toggle-chip" style="align-self:end;height:36px;">
+              <input type="checkbox" id="lat-include-tun" checked />
+              <span>含 TUN 查表 / MITM 证书阶段</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="kpi-grid" id="lat-kpi-grid"></div>
+
+        <div class="card devtools-workbench">
+          <div class="devtools-toolbar">
+            <div class="devtools-filter-pills" id="lat-source-pills">
+              <button type="button" class="pill-btn active" data-lat-source="all">全部记录</button>
+              <button type="button" class="pill-btn" data-lat-source="probe">主动探测</button>
+              <button type="button" class="pill-btn" data-lat-source="proxy">HTTP 代理</button>
+              <button type="button" class="pill-btn" data-lat-source="tun">TUN / MITM</button>
+            </div>
+            <input type="text" id="lat-search-input" placeholder="过滤 URL / 模型 / 路径 / Agent..." style="min-width:210px;max-width:280px;" />
+            <button type="button" class="btn btn-sm btn-secondary" id="lat-refresh-btn">⟳ 刷新列表</button>
+            <div class="lat-legend">
+              <span class="lat-legend-item"><i class="seg-dot cat-local"></i>本机处理</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-tun"></i>TUN 查表</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-mitm"></i>MITM 证书</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-dns"></i>DNS</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-proxy"></i>代理隧道</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-connect"></i>TCP</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-tls"></i>TLS</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-ttfb"></i>TTFB</span>
+              <span class="lat-legend-item"><i class="seg-dot cat-download"></i>下载</span>
+            </div>
+          </div>
+
+          <div class="table-wrap devtools-table-wrap">
+            <table class="data-table devtools-table">
+              <thead>
+                <tr>
+                  <th style="width:28%;">Target / Endpoint</th>
+                  <th style="width:13%;">Path / Pipeline</th>
+                  <th style="width:8%;">Status</th>
+                  <th style="width:9%;">本机开销</th>
+                  <th style="width:9%;">网络/代理</th>
+                  <th style="width:8%;">TTFB</th>
+                  <th style="width:8%;">Total</th>
+                  <th style="width:17%;" id="lat-waterfall-header">Waterfall</th>
+                </tr>
+              </thead>
+              <tbody id="lat-table-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="devtools-inspector" id="lat-inspector">
+            <div class="devtools-inspector-tabs">
+              <button type="button" class="dt-tab active" data-lat-tab="timing">Timing (阶段瀑布图)</button>
+              <button type="button" class="dt-tab" data-lat-tab="path">Local Path (本机路由链路)</button>
+              <button type="button" class="dt-tab" data-lat-tab="json">Raw JSON</button>
+              <div style="margin-left:auto;display:flex;align-items:center;gap:8px;padding-right:8px;">
+                <span id="lat-inspector-title" class="muted text-xs mono"></span>
+                <button type="button" class="btn btn-sm btn-secondary" id="lat-copy-json-btn">复制 JSON</button>
+              </div>
+            </div>
+            <div id="lat-inspector-body" class="devtools-inspector-body">
+              <div class="muted text-xs">点击上方「开始延迟测试」或在列表中选择任意一条请求记录查看 Chrome DevTools 风格的分阶段延迟瀑布图。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4.5: Local TUN Capture & Routing Policies (Organized into Submenus) -->
+      <section id="view-tun-routing" class="view">
+        <div class="subtabs">
+          <button class="subtab active" data-tun-subtab="overview">🛡️ 总览与状态</button>
+          <button class="subtab" data-tun-subtab="rules">🧭 路由策略</button>
+          <button class="subtab" data-tun-subtab="config">⚙️ 网络与防回环配置</button>
+          <button class="subtab" data-tun-subtab="guide">📋 接入指南与降级表</button>
+          <button class="subtab" data-tun-subtab="simulator">🧪 沙箱模拟与流日志</button>
+        </div>
+
+        <!-- TUN Subtab 1: Overview -->
+        <div id="tun-subview-overview" class="tun-subview active">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🛡️ 本地 TUN 捕获引擎与状态 (Plan 2: Base URL 优先 + TUN 选择性 MITM 兜底)</h3>
+                <p class="muted text-xs">默认运行于完全隔离的内存沙箱，绝不修改宿主机路由表；支持高优先级兼容 sing-box TUN 并自动防回环</p>
+              </div>
+              <div class="tun-action-bar">
+                <span id="tun-state-badge" class="badge badge-gray">已停止</span>
+                <button class="btn btn-sm btn-primary" id="tun-start-system-btn">🚀 启动宿主机真实 TUN (Wintun)</button>
+                <button class="btn btn-sm btn-secondary" id="tun-start-sandbox-btn">🧪 启动沙箱 TUN (测试)</button>
+                <button class="btn btn-sm btn-secondary" id="tun-stop-btn">⏹ 停止并回滚路由</button>
+                <a class="btn btn-sm btn-secondary" href="/api/tun/ca.crt" target="_blank">⬇ 导出 Root CA (.crt)</a>
+              </div>
+            </div>
+            <div id="tun-preflight-bar" class="muted text-xs" style="margin-bottom: 10px;"></div>
+            <div class="kpi-grid" id="tun-kpi-grid"></div>
+          </div>
+        </div>
+
+        <!-- TUN Subtab 2: Routing Policies -->
+        <div id="tun-subview-rules" class="tun-subview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🧭 本地 TUN 路由策略 (Routing Policies)</h3>
+                <p class="muted text-xs">按优先级顺序匹配：命中 Agent 捕获规则进入 LLM 网关并写入 SQLite 日志，其余全部直连下一层 (sing-box / 物理网卡) 且不解密</p>
+              </div>
+              <div class="tun-action-bar">
+                <button class="btn btn-sm btn-secondary" id="tun-reset-rules-btn">↺ 重置默认规则</button>
+                <button class="btn btn-sm btn-primary" id="tun-add-rule-btn">+ 新增路由策略</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>优先级</th>
+                    <th>策略名称</th>
+                    <th>动作</th>
+                    <th>捕获模式 (方案 2)</th>
+                    <th>归因 Agent</th>
+                    <th>进程匹配</th>
+                    <th>域名 / SNI 匹配</th>
+                    <th>端口 / 协议</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tun-rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TUN Subtab 3: Network & Anti-Loop Configuration -->
+        <div id="tun-subview-config" class="tun-subview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🔀 sing-box TUN 共存优先级 &amp; 防回环配置</h3>
+                <p id="tun-priority-note" class="muted text-xs"></p>
+              </div>
+            </div>
+            <div id="tun-topology-box" style="margin-bottom: 14px;"></div>
+            <form id="tun-config-form" class="settings-form">
+              <div class="form-row">
+                <label>
+                  <span>路由抢占策略 (Route Strategy)</span>
+                  <small class="muted">split_prefix_override 使用 /2 路由 + Metric 1 严格优先于 sing-box 的 /1 与 /0</small>
+                </label>
+                <select id="tun-cfg-strategy">
+                  <option value="split_prefix_override">split_prefix_override (/2 + Metric 1, 推荐)</option>
+                  <option value="metric_only">metric_only (0.0.0.0/0 + Metric 1)</option>
+                  <option value="targeted_cidrs">targeted_cidrs (仅目标 LLM 网段)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>下一层转发模式 (Next-Hop Mode)</span>
+                  <small class="muted">proxy_chain 通过 127.0.0.1 链入 sing-box 本地端口，零 L3 TUN 回环</small>
+                </label>
+                <select id="tun-cfg-nexthop">
+                  <option value="auto">auto (优先代理链，次选网卡绑定)</option>
+                  <option value="proxy_chain">proxy_chain (sing-box 本地 mixed/SOCKS5)</option>
+                  <option value="interface_bind">interface_bind (IP_UNICAST_IF 绑定下一层网卡)</option>
+                  <option value="physical_nic">physical_nic (直出物理网卡)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>sing-box 本地代理入口 (Upstream Proxy URL)</span>
+                  <small class="muted">例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:2080</small>
+                </label>
+                <input type="text" id="tun-cfg-proxy-url" placeholder="http://127.0.0.1:7890" />
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>TUN 虚拟网卡 IP / Metric</span>
+                  <small class="muted">与 sing-box (172.19.0.1) 网段隔离，默认 172.29.0.1 / Metric 1</small>
+                </label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="tun-cfg-ip" style="flex:2;" />
+                  <input type="number" id="tun-cfg-metric" min="1" max="100" style="flex:1;" />
+                </div>
+              </div>
+              <div class="form-row">
+                <label>
+                  <span>选择性 TLS MITM / 屏蔽 QUIC / Cert Pinning 自动降级</span>
+                  <small class="muted">仅解密命中捕获规则的流量；屏蔽 UDP/443 迫使降级 TCP；握手失败自动放行</small>
+                </label>
+                <div style="display:flex; gap:12px; flex-wrap:wrap;">
+                  <label class="toggle-chip"><input type="checkbox" id="tun-cfg-mitm" /><span>选择性 MITM</span></label>
+                  <label class="toggle-chip"><input type="checkbox" id="tun-cfg-quic" /><span>屏蔽 QUIC</span></label>
+                  <label class="toggle-chip"><input type="checkbox" id="tun-cfg-pinning" /><span>Pinning 自动降级</span></label>
+                  <label class="toggle-chip"><input type="checkbox" id="tun-cfg-exclude-meta" /><span>排除非对话日志/元数据</span></label>
+                  <label class="toggle-chip"><input type="checkbox" id="tun-cfg-antiloop" /><span>严格防回环</span></label>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">💾 保存 TUN 与防回环配置</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- TUN Subtab 4: Integration Guide & Cert Pinning Table -->
+        <div id="tun-subview-guide" class="tun-subview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>📋 方案 2 混合接入配置 &amp; sing-box 兼容模板</h3>
+                <p class="muted text-xs">Claude Code / Codex 优先 Base URL，Antigravity 等走 TUN 兜底 + 多运行时 CA 信任</p>
+              </div>
+            </div>
+            <div class="subtabs" style="margin-bottom: 10px;">
+              <button class="btn btn-sm btn-secondary tun-guide-tab active" data-guide-tab="ps">PowerShell (方案 2 + CA)</button>
+              <button class="btn btn-sm btn-secondary tun-guide-tab" data-guide-tab="singbox">sing-box 配置片段</button>
+              <button class="btn btn-sm btn-secondary tun-guide-tab" data-guide-tab="pinning">Cert Pinning 降级表</button>
+            </div>
+            <pre id="tun-guide-code" class="code-block" style="max-height: 360px; overflow:auto;"></pre>
+            <div id="tun-pinning-box" class="hidden">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span class="muted text-xs">握手报 unknown_ca / bad_certificate 时自动降级 L4 透传</span>
+                <button class="btn btn-sm btn-danger" id="tun-clear-pinning-btn">清空临时降级表</button>
+              </div>
+              <div id="tun-pinning-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TUN Subtab 5: Simulator & Live Flow Audit Log -->
+        <div id="tun-subview-simulator" class="tun-subview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🧪 隔离沙箱流量模拟器 (Sandbox Flow Simulator · 零宿主机路由改动)</h3>
+                <p class="muted text-xs">模拟任意本地进程与目标域名流量，实时验证 L3 网卡优先级、防回环保护、QUIC 降级、Cert Pinning 自动降级与 SQLite 日志入库</p>
+              </div>
+            </div>
+            <div class="tun-presets">
+              <button class="btn btn-sm btn-secondary" data-sim-preset="antigravity">⚡ Antigravity (TUN MITM + 写日志)</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="claude-base">🟣 Claude Code (Base URL 优先)</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="claude-tun">🟣 Claude Code (TUN 兜底 + 写日志)</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="codex-tun">🟢 Codex CLI (TUN 兜底 + 写日志)</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="quic">🚫 Antigravity QUIC UDP/443</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="pinning">🔓 Cert Pinning 自动降级</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="chrome">🌐 Chrome 非 Agent (直连下一层)</button>
+              <button class="btn btn-sm btn-secondary" data-sim-preset="singbox-loop">🔁 sing-box 进程 (防回环)</button>
+            </div>
+            <div class="filter-bar" style="margin-top: 10px;">
+              <input type="text" id="sim-process" value="antigravity.exe" placeholder="进程名 (如 antigravity.exe)" />
+              <input type="text" id="sim-domain" value="cloudcode-pa.googleapis.com" placeholder="目标域名 / SNI" />
+              <input type="text" id="sim-dst-ip" value="142.250.190.10" placeholder="目标 IP" style="max-width: 145px;" />
+              <input type="number" id="sim-dst-port" value="443" placeholder="端口" style="max-width: 90px;" />
+              <select id="sim-protocol" style="max-width: 95px;">
+                <option value="tcp" selected>TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+              <label class="toggle-chip" style="padding: 5px 10px;">
+                <input type="checkbox" id="sim-record-log" checked />
+                <span>捕获时写入 SQLite 日志</span>
+              </label>
+              <button class="btn btn-primary" id="sim-run-btn">▶ 运行沙箱模拟</button>
+            </div>
+            <div id="sim-result-box" class="tun-sim-result muted">点击上方预设或输入自定义流参数运行沙箱测试。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>📡 实时 TUN 流量路由审计流 (Recent TUN Flows)</h3>
+                <p class="muted text-xs">展示最近经过沙箱/TUN 引擎的流量判定、防回环记录、跳数路径及关联 SQLite Request ID</p>
+              </div>
+              <div class="tun-action-bar">
+                <select id="tun-flow-level-filter" class="select-sm">
+                  <option value="debug" selected>等级: DEBUG+ (全部)</option>
+                  <option value="info">等级: INFO+ (捕获/告警/错误)</option>
+                  <option value="warn">等级: WARN+ (仅告警/防回环/降级)</option>
+                  <option value="error">等级: ERROR (仅错误)</option>
+                </select>
+                <button class="btn btn-sm btn-secondary" id="tun-clear-flows-btn">🗑 清空流记录</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>时间 / 等级</th>
+                    <th>进程</th>
+                    <th>目标域名 / IP:Port</th>
+                    <th>L3 命中网卡</th>
+                    <th>决策动作</th>
+                    <th>命中策略 / Agent</th>
+                    <th>下一跳 / 详情</th>
+                  </tr>
+                </thead>
+                <tbody id="tun-flows-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View: Antigravity Multi-Account Auto-Rotation Pool (CC Switch-style) -->
+      <section id="view-antigravity-pool" class="view">
+        <div class="kpi-grid" id="ag-pool-kpis"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>🔄 轮换策略与低额度阈值 (CC Switch-style Auto-Rotation)</h3>
+              <p class="muted text-xs">按优先级队列 (P1/P2/...) 或剩余额度自动选择账号；当额度低于阈值或触发 HTTP 429 / RESOURCE_EXHAUSTED 时自动冷却并无缝切换</p>
+            </div>
+            <div class="tun-action-bar">
+              <button class="btn btn-sm btn-secondary" id="ag-force-rotate-btn">⇄ 立即切换下一账号</button>
+              <button class="btn btn-sm btn-primary" id="ag-add-account-btn">+ 添加账号</button>
+            </div>
+          </div>
+
+          <form id="ag-config-form" class="settings-form">
+            <div class="grid-2">
+              <div class="form-row">
+                <label><span>启用自动轮换</span><small class="muted">开启后代理与 TUN MITM 自动注入当前活跃账号</small></label>
+                <input type="checkbox" id="ag-cfg-enabled" />
+              </div>
+              <div class="form-row">
+                <label><span>轮换策略 (Strategy)</span><small class="muted">priority_failover 类似 CC Switch 队列</small></label>
+                <select id="ag-cfg-strategy">
+                  <option value="priority_failover">priority_failover (优先级粘性队列 · 推荐)</option>
+                  <option value="highest_quota">highest_quota (始终选择最高剩余额度)</option>
+                  <option value="round_robin">round_robin (健康账号轮询)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label><span>低额度自动切换阈值 (%)</span><small class="muted">有效额度 &lt;= 该阈值时自动切换下一账号</small></label>
+                <input type="number" id="ag-cfg-low-threshold" min="0" max="99" step="1" value="15" />
+              </div>
+              <div class="form-row">
+                <label><span>429 冷却时长 (秒)</span><small class="muted">触发 RESOURCE_EXHAUSTED 后暂避秒数</small></label>
+                <input type="number" id="ag-cfg-cooldown" min="1" max="86400" value="300" />
+              </div>
+              <div class="form-row">
+                <label><span>429 自动故障转移重试</span><small class="muted">遇到 429 时立即换号重试同一请求</small></label>
+                <input type="checkbox" id="ag-cfg-retry-429" checked />
+              </div>
+              <div class="form-row">
+                <label><span>最大换号重试次数</span><small class="muted">单次请求最多尝试账号数</small></label>
+                <input type="number" id="ag-cfg-max-attempts" min="1" max="10" value="3" />
+              </div>
+              <div class="form-row">
+                <label><span>TUN MITM 自动注入</span><small class="muted">在透明捕获链路同步启用账号轮换与额度解析</small></label>
+                <input type="checkbox" id="ag-cfg-tun-inject" checked />
+              </div>
+              <div class="form-row">
+                <label><span>响应自动同步额度</span><small class="muted">解析 retrieveUserQuotaSummary / fetchAvailableModels</small></label>
+                <input type="checkbox" id="ag-cfg-auto-sync" checked />
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary btn-sm">💾 保存轮换策略配置</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="ag-refresh-pool-btn">⟳ 刷新账号池</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>📋 故障转移账号队列 (Failover Queue)</h3>
+              <p class="muted text-xs">所有 OAuth Access Token / Refresh Token 在 API 与界面中严格脱敏显示</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>优先级</th>
+                  <th>账号名称 / Email</th>
+                  <th>Token Hint</th>
+                  <th>5h 额度</th>
+                  <th>Weekly 额度</th>
+                  <th>状态</th>
+                  <th>调用 / 切入</th>
+                  <th>冷却 / 最近错误</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="ag-accounts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>🧪 低额度自动轮换模拟器</h3>
+                <p class="muted text-xs">纯内存沙箱模拟（不影响真实账号池），验证低额度阈值切换与 429 自动故障转移</p>
+              </div>
+              <button class="btn btn-sm btn-primary" id="ag-run-sim-btn">▶ 运行低额度自动轮换模拟</button>
+            </div>
+            <div class="filter-bar" style="margin-bottom:8px;">
+              <input type="number" id="ag-sim-reqs" min="1" max="50" value="10" style="max-width:110px;" title="模拟请求数" placeholder="请求数" />
+              <input type="number" id="ag-sim-drain" min="0.01" max="1" step="0.01" value="0.15" style="max-width:110px;" title="每次耗费额度" placeholder="消耗比例" />
+              <input type="text" id="ag-sim-429" value="5" style="max-width:130px;" title="注入429的请求序号(逗号分隔)" placeholder="429序号 如 3,7" />
+            </div>
+            <div id="ag-sim-result" class="tun-sim-result muted">点击「运行低额度自动轮换模拟」查看逐步换号轨迹。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>📜 账号切换审计记录 (Switch History)</h3>
+                <p class="muted text-xs">记录每次低额度、429 限流、连续错误或手动切换事件</p>
+              </div>
+              <button class="btn btn-sm btn-secondary" id="ag-clear-switches-btn">🗑 清空记录</button>
+            </div>
+            <div class="table-wrap" style="max-height:360px;overflow:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>切换路径</th>
+                    <th>原因</th>
+                    <th>额度变化</th>
+                  </tr>
+                </thead>
+                <tbody id="ag-switches-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 5: Settings -->
+      <section id="view-settings" class="view">
+        <div class="card settings-card">
+          <div class="card-header">
+            <h3>⚙️ 网关全局设置 (Gateway Settings)</h3>
+          </div>
+          <form id="settings-form" class="settings-form">
+            <div class="form-row">
+              <label>
+                <span>默认上游 Base URL</span>
+                <small class="muted">当未匹配任何模型路由且未传 X-Upstream-Base-Url 时的兜底地址</small>
+              </label>
+              <input type="text" id="set-default-url" required />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>严格透传模式 (Passthrough Strict Mode)</span>
+                <small class="muted">开启后强制所有请求使用客户端自带密钥透传，禁止回退到网关存储或环境变量密钥</small>
+              </label>
+              <input type="checkbox" id="set-strict-passthrough" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>允许动态上游头 (X-Upstream-Base-Url)</span>
+                <small class="muted">允许客户端通过请求头动态指定上游端点（支持本地 vLLM / Ollama / 自建网关）</small>
+              </label>
+              <input type="checkbox" id="set-allow-dynamic" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>动态上游 Allowlist（每行一个前缀或域名，留空不限制）</span>
+                <small class="muted">生产环境建议配置允许的上游域名以防 SSRF</small>
+              </label>
+              <textarea id="set-allowlist" rows="3" placeholder="https://api.openai.com&#10;http://127.0.0.1"></textarea>
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>记录完整请求体 (Store Request Body)</span>
+                <small class="muted">保存在 SQLite request_logs.request_body_json（绝不保存 Authorization 密钥头）</small>
+              </label>
+              <input type="checkbox" id="set-store-req" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>记录完整响应体 (Store Response Body)</span>
+                <small class="muted">非流式完整响应或流式 SSE 原始块截断记录</small>
+              </label>
+              <input type="checkbox" id="set-store-resp" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>单条 Body 最大日志字节数</span>
+                <small class="muted">防止超大上下文或附件撑爆 SQLite（默认 262144 bytes = 256KB）</small>
+              </label>
+              <input type="number" id="set-max-bytes" min="1024" max="4194304" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>流式自动注入 Usage 统计 (inject_stream_usage)</span>
+                <small class="muted">为 OpenAI 流式 chat/completions 自动补充 stream_options.include_usage=true 以便统计 Token</small>
+              </label>
+              <input type="checkbox" id="set-inject-usage" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>强制要求 Agent ID (Require Agent ID)</span>
+                <small class="muted">开启后未携带 Agent 归因标识的请求将被拒绝并返回 400</small>
+              </label>
+              <input type="checkbox" id="set-require-agent" />
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>打开网关时自动开启 TUN 模式 (Auto-Start TUN)</span>
+                <small class="muted">启动网关时自动开启 TUN；若选择宿主机真实 TUN 且当前非管理员权限，将自动弹出 Windows UAC 提权窗口</small>
+              </label>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <input type="checkbox" id="set-auto-start-tun" />
+                <select id="set-auto-start-tun-mode" style="min-width:190px;">
+                  <option value="system">system (宿主机真实 TUN)</option>
+                  <option value="sandbox">sandbox (隔离沙箱 TUN)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label>
+                <span>日志保留天数 (Log Retention Days)</span>
+                <small class="muted">设为 <strong>-1</strong>（默认）表示永久保留、绝不自动删除记录；设为正整数表示仅清理早于该天数的历史日志</small>
+              </label>
+              <input type="number" id="set-retention-days" min="-1" max="3650" value="-1" />
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">💾 保存设置</button>
+              <button type="button" class="btn btn-secondary" id="settings-purge-range-btn">🕒 按时间段清理日志</button>
+              <button type="button" class="btn btn-danger" id="purge-logs-btn">🗑 按保留天数清理历史日志</button>
+              <span id="settings-status" class="muted"></span>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Drawer (Session Replay or Request Inspector) -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detail-drawer" class="drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-title">详情</h2>
+        <div id="drawer-subtitle" class="muted text-xs"></div>
+      </div>
+      <button class="btn btn-sm btn-secondary" id="drawer-close-btn">✕ 关闭</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Generic Modal (Provider Route / Agent Editor) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">编辑</h3>
+        <button class="btn btn-sm btn-secondary" id="modal-close-btn">✕</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
