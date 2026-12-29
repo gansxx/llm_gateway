@@ -4,6 +4,7 @@ const state = {
   currentProvSubtab: "pricing",
   currentTunSubtab: "overview",
   currentPgSubtab: "chat",
+  currentTestingTab: "chat",
   hours: 24,
   logsOffset: 0,
   logsLimit: 25,
@@ -26,19 +27,25 @@ const state = {
   latencySelectedKey: null,
   latencyInspectorTab: "timing",
   buildProfile: "",
+  // Antigravity local account auto-discovery state
+  agLocalSyncedOnce: false,
+  agLastLocalReport: null,
 };
 
 const VIEW_META = {
-  overview: ["概览 Overview", "实时监控 API 调用、Token 消耗、透传安全与多 Agent 归因"],
-  "sessions-logs": ["会话与日志 Sessions & Logs", "按会话回放、重命名或手动删除历史会话与单条请求日志"],
-  "multi-agent": ["多 Agent 追踪 & 归因", "即使多 Agent 共用同一 API Key 与同一模型，也能精确拆分追踪"],
-  providers: ["模型定价与路由 Pricing & Routes", "精细到 Provider × Model 的 Token / 缓存单价表与上游路由配置"],
-  skills: ["可复用 Skill 挂载中心", "一次上传 SKILL.md / JSON，挂载到多个 Agent 自动注入代理请求；查看 /help API 文档"],
-  playground: ["对话测试 & 网关 API 调试", "安全调用路由内置或环境变量密钥完成对话测试，并一键调试网关基础 API"],
-  latency: ["延迟测试 & 本机路由分析", "Chrome DevTools 风格分阶段瀑布图：识别 SQLite、TUN 查表、MITM、代理链与上游延迟瓶颈"],
-  "tun-routing": ["本地 TUN 与路由策略", "方案 2 混合架构：子菜单化配置捕获策略、sing-box 共存防回环、接入指南与沙箱模拟"],
-  "antigravity-pool": ["Antigravity 多账号轮换池", "参照 CC Switch 优先级队列：低额度自动切换、429 故障转移重试与切换审计"],
-  settings: ["网关设置 Gateway Settings", "配置严格透传模式、动态上游白名单、自动启动 TUN 与日志永久保留策略"],
+  overview: ["概览 Overview", "实时监控 API 调用、Token 消耗、透传安全与多 Agent 归因", "核心观测"],
+  "sessions-logs": ["会话与日志", "按会话回放、重命名或手动删除历史会话与单条请求日志", "核心观测"],
+  "multi-agent": ["多 Agent 追踪", "即使多 Agent 共用同一 API Key 与同一模型，也能精确拆分追踪", "核心观测"],
+  providers: ["模型定价与路由", "精细到 Provider × Model 的 Token / 缓存单价表与上游路由配置", "路由与治理"],
+  skills: ["技能挂载 Skills", "一次上传 SKILL.md / JSON，挂载到多个 Agent 自动注入代理请求；查看 /help API 文档", "路由与治理"],
+  "tun-routing": ["本地 TUN 与策略", "方案 2 混合架构：子菜单化配置捕获策略、sing-box 共存防回环、接入指南与实时审计", "路由与治理"],
+  "antigravity-pool": ["Antigravity 账号池", "参照 CC Switch 优先级队列：低额度自动切换、429 故障转移重试与切换审计", "路由与治理"],
+  "unimplemented-guardrails": ["预算与限流", "按 Agent / 凭证指纹 / 模型的配额熔断与速率限制（尚未加入）", "规划能力"],
+  "unimplemented-evals": ["提示词与评测", "Prompt 版本管理、数据集回放与效果回归评测（尚未加入）", "规划能力"],
+  testing: ["测试与杂项", "统一收口对话测试、API 调试、DevTools 延迟瀑布分析与隔离沙箱模拟", "系统与工具"],
+  playground: ["测试与杂项", "统一收口对话测试、API 调试、DevTools 延迟瀑布分析与隔离沙箱模拟", "系统与工具"],
+  latency: ["测试与杂项", "统一收口对话测试、API 调试、DevTools 延迟瀑布分析与隔离沙箱模拟", "系统与工具"],
+  settings: ["网关设置", "配置严格透传模式、动态上游白名单、自动启动 TUN 与日志永久保留策略", "系统与工具"],
 };
 
 function esc(str) {
@@ -109,7 +116,85 @@ async function apiFetch(url, opts = {}) {
   return res.json();
 }
 
+function closeMobileSidebar() {
+  document.getElementById("sidebar")?.classList.remove("mobile-open");
+  document.getElementById("sidebar-backdrop")?.classList.remove("open");
+}
+
+function initSidebarControls() {
+  const shell = document.getElementById("app-shell");
+  const sidebar = document.getElementById("sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const collapseBtn = document.getElementById("sidebar-collapse-btn");
+  const mobileMenuBtn = document.getElementById("mobile-menu-btn");
+  const searchInput = document.getElementById("sidebar-search-input");
+
+  try {
+    if (localStorage.getItem("llm_gw_sidebar_collapsed") === "1") {
+      shell?.classList.add("sidebar-collapsed");
+    }
+  } catch (_) {}
+
+  collapseBtn?.addEventListener("click", () => {
+    if (!shell) return;
+    const collapsed = shell.classList.toggle("sidebar-collapsed");
+    try {
+      localStorage.setItem("llm_gw_sidebar_collapsed", collapsed ? "1" : "0");
+    } catch (_) {}
+  });
+
+  mobileMenuBtn?.addEventListener("click", () => {
+    sidebar?.classList.toggle("mobile-open");
+    backdrop?.classList.toggle("open");
+  });
+
+  backdrop?.addEventListener("click", closeMobileSidebar);
+
+  const filterNav = (raw) => {
+    const kw = (raw || "").trim().toLowerCase();
+    document.querySelectorAll(".nav-group").forEach((group) => {
+      let visibleCount = 0;
+      group.querySelectorAll(".nav-item").forEach((item) => {
+        const text = (item.textContent || "").toLowerCase();
+        const extra = (item.dataset.keywords || "").toLowerCase();
+        const match = !kw || text.includes(kw) || extra.includes(kw);
+        item.classList.toggle("hidden-item", !match);
+        if (match) visibleCount += 1;
+      });
+      group.classList.toggle("hidden-group", visibleCount === 0);
+    });
+  };
+
+  searchInput?.addEventListener("input", (e) => filterNav(e.target.value));
+  searchInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      searchInput.value = "";
+      filterNav("");
+      searchInput.blur();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (shell?.classList.contains("sidebar-collapsed") && window.innerWidth > 960) return;
+      e.preventDefault();
+      searchInput?.focus();
+    }
+  });
+}
+
 function switchView(view, subtab = null) {
+  // Backward-compatibility aliases for consolidated Testing & Misc hub
+  if (view === "playground") {
+    view = "testing";
+    subtab = subtab || "chat";
+  } else if (view === "latency") {
+    view = "testing";
+    subtab = "latency";
+  }
+
   state.currentView = view;
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view);
@@ -117,14 +202,38 @@ function switchView(view, subtab = null) {
   document.querySelectorAll(".view").forEach((s) => {
     s.classList.toggle("active", s.id === `view-${view}`);
   });
-  const [title, subtitle] = VIEW_META[view] || ["Dashboard", ""];
-  document.getElementById("page-title").textContent = title;
-  document.getElementById("page-subtitle").textContent = subtitle;
+  const [title, subtitle, group] = VIEW_META[view] || ["Dashboard", "", "核心观测"];
+  const titleEl = document.getElementById("page-title");
+  const subEl = document.getElementById("page-subtitle");
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = subtitle;
+  const bcGroup = document.getElementById("breadcrumb-group");
+  const bcCurrent = document.getElementById("breadcrumb-current");
+  if (bcGroup) bcGroup.textContent = group || "控制台";
+  if (bcCurrent) bcCurrent.textContent = title;
+
+  closeMobileSidebar();
 
   if (view === "sessions-logs" && subtab) {
     switchSubtab(subtab);
   }
+  if (view === "testing" && subtab) {
+    switchTestingTab(subtab);
+  }
   refreshCurrentView();
+}
+
+function switchTestingTab(tab) {
+  state.currentTestingTab = tab;
+  if (tab === "chat" || tab === "api") {
+    state.currentPgSubtab = tab;
+  }
+  document.querySelectorAll(".subtab[data-testing-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.testingTab === tab);
+  });
+  document.querySelectorAll("#view-testing .testing-subview").forEach((v) => {
+    v.classList.toggle("active", v.id === `testing-subview-${tab}`);
+  });
 }
 
 function switchSubtab(subtab) {
@@ -149,12 +258,9 @@ function switchTunSubtab(subtab) {
 
 function switchPgSubtab(subtab) {
   state.currentPgSubtab = subtab;
-  document.querySelectorAll(".subtab[data-pg-subtab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.pgSubtab === subtab);
-  });
-  document.querySelectorAll("#view-playground .subview").forEach((v) => {
-    v.classList.toggle("active", v.id === `pg-subview-${subtab}`);
-  });
+  if (subtab === "chat" || subtab === "api") {
+    switchTestingTab(subtab);
+  }
 }
 
 function switchProvSubtab(subtab) {
@@ -191,11 +297,16 @@ async function refreshCurrentView() {
     } else if (state.currentView === "multi-agent") await loadMultiAgent();
     else if (state.currentView === "providers") await Promise.all([loadModelPricing(), loadProviders()]);
     else if (state.currentView === "skills") await loadSkills();
-    else if (state.currentView === "playground") await loadPlayground();
+    else if (state.currentView === "testing") {
+      if (state.currentTestingTab === "latency") await loadLatencyView();
+      else if (state.currentTestingTab === "sandboxes") await Promise.all([loadTunView(), loadAntigravityPool()]);
+      else await loadPlayground();
+    } else if (state.currentView === "playground") await loadPlayground();
     else if (state.currentView === "latency") await loadLatencyView();
     else if (state.currentView === "tun-routing") await loadTunView();
     else if (state.currentView === "antigravity-pool") await loadAntigravityPool();
     else if (state.currentView === "settings") await loadSettings();
+    // unimplemented-* views are static placeholders and require no API fetch
   } catch (err) {
     console.error(err);
     showToast("加载失败: " + err.message);
@@ -274,22 +385,24 @@ function renderTimeseriesChart(points) {
     return;
   }
   const w = 520;
-  const h = 170;
-  const pad = 22;
+  const h = 176;
+  const pad = 24;
   const maxReq = Math.max(...points.map((p) => p.requests), 1);
-  const barW = Math.max(8, Math.floor((w - pad * 2) / points.length) - 4);
+  const slotW = (w - pad * 2) / points.length;
+  const barW = Math.min(28, Math.max(6, Math.floor(slotW) - 5));
+  const midY = Math.round(pad + (h - pad * 2) * 0.5);
 
   const bars = points
     .map((p, idx) => {
       const barH = Math.max(4, Math.round(((h - pad * 2) * p.requests) / maxReq));
-      const x = pad + idx * ((w - pad * 2) / points.length);
+      const x = pad + idx * slotW + (slotW - barW) / 2;
       const y = h - pad - barH;
       const errH = p.errors > 0 ? Math.max(3, Math.round((barH * p.errors) / p.requests)) : 0;
       return `
         <g>
           <title>${esc(p.bucket)}: ${p.requests} 次请求, ${p.errors} 错误, ${p.tokens} tokens</title>
-          <rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="#38bdf8" opacity="0.85" />
-          ${errH > 0 ? `<rect x="${x}" y="${h - pad - errH}" width="${barW}" height="${errH}" rx="2" fill="#ef4444" />` : ""}
+          <rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="#1D4AFF" opacity="0.88" />
+          ${errH > 0 ? `<rect x="${x}" y="${h - pad - errH}" width="${barW}" height="${errH}" rx="2" fill="#C81E1E" />` : ""}
         </g>
       `;
     })
@@ -299,11 +412,15 @@ function renderTimeseriesChart(points) {
   const lastLabel = points[points.length - 1]?.bucket?.slice(5) || "";
 
   el.innerHTML = `
-    <svg viewBox="0 0 ${w} ${h}" width="100%" height="180">
-      <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#263248" stroke-width="1" />
+    <svg viewBox="0 0 ${w} ${h}" width="100%" height="184" role="img" aria-label="请求与 Token 时序趋势">
+      <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="#E5E5DE" stroke-width="1" stroke-dasharray="3 3" />
+      <line x1="${pad}" y1="${midY}" x2="${w - pad}" y2="${midY}" stroke="#E5E5DE" stroke-width="1" stroke-dasharray="3 3" />
+      <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#DFDFD8" stroke-width="1" />
       ${bars}
-      <text x="${pad}" y="${h - 5}" fill="#94a3b8" font-size="10">${esc(firstLabel)}</text>
-      <text x="${w - pad}" y="${h - 5}" fill="#94a3b8" font-size="10" text-anchor="end">${esc(lastLabel)} (峰值 ${maxReq})</text>
+      <text x="${pad}" y="${h - 6}" fill="#6A6D77" font-size="10">${esc(firstLabel)}</text>
+      <text x="${w - pad}" y="${h - 6}" fill="#6A6D77" font-size="10" text-anchor="end">${esc(lastLabel)} (峰值 ${maxReq})</text>
+      <text x="${pad - 4}" y="${pad + 3}" fill="#6A6D77" font-size="9.5" text-anchor="end">${maxReq}</text>
+      <text x="${pad - 4}" y="${midY + 3}" fill="#6A6D77" font-size="9.5" text-anchor="end">${Math.round(maxReq / 2)}</text>
     </svg>
   `;
 }
@@ -409,7 +526,7 @@ function updateSessionSelectionUI() {
   const btn = document.getElementById("sess-batch-delete-btn");
   if (btn) {
     btn.disabled = checked.length === 0;
-    btn.textContent = `🗑 删除选中会话 (${checked.length})`;
+    btn.textContent = `删除选中会话 (${checked.length})`;
   }
   const all = [...document.querySelectorAll(".sess-row-check")];
   const selectAll = document.getElementById("sess-select-all");
@@ -486,7 +603,7 @@ function updateLogSelectionUI() {
   const btn = document.getElementById("log-batch-delete-btn");
   if (btn) {
     btn.disabled = checked.length === 0;
-    btn.textContent = `🗑 删除选中日志 (${checked.length})`;
+    btn.textContent = `删除选中日志 (${checked.length})`;
   }
   const all = [...document.querySelectorAll(".log-row-check")];
   const selectAll = document.getElementById("log-select-all");
@@ -2146,6 +2263,8 @@ async function runPurgeRange(dryRun) {
 
 /* ==================== Init & Events ==================== */
 document.addEventListener("DOMContentLoaded", () => {
+  initSidebarControls();
+
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
@@ -2161,6 +2280,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".subtab[data-pg-subtab]").forEach((btn) => {
     btn.addEventListener("click", () => switchPgSubtab(btn.dataset.pgSubtab));
   });
+  document.querySelectorAll(".subtab[data-testing-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchTestingTab(btn.dataset.testingTab);
+      if (state.currentView === "testing") refreshCurrentView();
+    });
+  });
   document.querySelectorAll(".subtab[data-prov-subtab]").forEach((btn) => {
     btn.addEventListener("click", () => switchProvSubtab(btn.dataset.provSubtab));
   });
@@ -2173,6 +2298,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Antigravity multi-account pool controls
   document.getElementById("ag-config-form")?.addEventListener("submit", saveAntigravityConfig);
+  document.getElementById("ag-sync-local-btn")?.addEventListener("click", () => syncAntigravityLocalAccounts(true));
   document.getElementById("ag-add-account-btn")?.addEventListener("click", () => openAntigravityAccountModal(null));
   document.getElementById("ag-force-rotate-btn")?.addEventListener("click", forceRotateAntigravityAccount);
   document.getElementById("ag-refresh-pool-btn")?.addEventListener("click", loadAntigravityPool);
@@ -2411,9 +2537,9 @@ async function loadTunView() {
   const s = status.stats;
   document.getElementById("tun-kpi-grid").innerHTML = `
     <div class="kpi-card"><div class="kpi-label">处理总流量</div><div class="kpi-value">${fmtNum(s.total_flows)}</div><div class="kpi-sub">Active Outbound Tuples: ${s.active_outbound_tuples}</div></div>
-    <div class="kpi-card"><div class="kpi-label">Agent 捕获 / 写日志</div><div class="kpi-value" style="color:#c084fc;">${fmtNum(s.captured_flows)} / ${fmtNum(s.captured_logged_to_sqlite)}</div><div class="kpi-sub">MITM Leaf Cache: ${s.cached_mitm_leaf_certs}</div></div>
-    <div class="kpi-card"><div class="kpi-label">直连下一层 (不经网关)</div><div class="kpi-value" style="color:#5eead4;">${fmtNum(s.direct_next_hop_flows)}</div><div class="kpi-sub">纯 L4 透传不解密</div></div>
-    <div class="kpi-card"><div class="kpi-label">防回环拦截</div><div class="kpi-value" style="color:#fcd34d;">${fmtNum(s.loops_prevented)}</div><div class="kpi-sub">Self-PID=${status.self_pid} · sing-box 隔离</div></div>
+    <div class="kpi-card"><div class="kpi-label">Agent 捕获 / 写日志</div><div class="kpi-value kpi-purple">${fmtNum(s.captured_flows)} / ${fmtNum(s.captured_logged_to_sqlite)}</div><div class="kpi-sub">MITM Leaf Cache: ${s.cached_mitm_leaf_certs}</div></div>
+    <div class="kpi-card"><div class="kpi-label">直连下一层 (不经网关)</div><div class="kpi-value kpi-teal">${fmtNum(s.direct_next_hop_flows)}</div><div class="kpi-sub">纯 L4 透传不解密</div></div>
+    <div class="kpi-card"><div class="kpi-label">防回环拦截</div><div class="kpi-value kpi-amber">${fmtNum(s.loops_prevented)}</div><div class="kpi-sub">Self-PID=${status.self_pid} · sing-box 隔离</div></div>
     <div class="kpi-card"><div class="kpi-label">QUIC 降级 / Pinning 降级</div><div class="kpi-value">${fmtNum(s.quic_downgrades)} / ${fmtNum(s.pinning_fallbacks)}</div><div class="kpi-sub">临时 Pinning Bypass: ${status.pinning_bypasses.length}</div></div>
   `;
 
@@ -3110,7 +3236,7 @@ async function submitPlaygroundChat(ev) {
 
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "⏳ 请求中...";
+    btn.textContent = "请求中...";
   }
   try {
     const res = await apiFetch("/api/playground/chat", {
@@ -3145,7 +3271,7 @@ async function submitPlaygroundChat(ev) {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "🚀 发送测试对话";
+      btn.textContent = "发送测试对话";
     }
   }
 }
@@ -4052,10 +4178,117 @@ function renderAgStatusBadge(acct) {
   return `<span class="badge badge-blue">standby</span>`;
 }
 
-async function loadAntigravityPool() {
-  const snap = await apiFetch("/api/antigravity/pool");
+function renderAgLocalStatusBanner(report, accountCount) {
+  const el = document.getElementById("ag-local-status-banner");
+  if (!el) return;
+  if (!report) {
+    el.innerHTML = "";
+    return;
+  }
+  const sources = report.scanned_sources || [];
+  const sourceRows = sources
+    .map((s) => {
+      const stateText = s.error
+        ? `<span class="badge badge-red">读取失败</span> ${esc(s.error)}`
+        : !s.exists
+        ? `<span class="badge badge-gray">不存在</span>`
+        : s.accounts_found > 0
+        ? `<span class="badge badge-green">发现 ${s.accounts_found} 个</span>`
+        : `<span class="badge badge-amber">无可用 Token</span>`;
+      return `<li><span class="local-src-label">${esc(s.label)}</span> <code class="text-xs">${esc(s.path)}</code> ${stateText}</li>`;
+    })
+    .join("");
+
+  const detailsHtml = sources.length
+    ? `<details class="local-sources-details">
+         <summary>查看已扫描的 ${sources.length} 个本地路径明细</summary>
+         <ul class="local-sources-list">${sourceRows}</ul>
+       </details>`
+    : "";
+
+  if (!report.manual_input_required) {
+    el.innerHTML = `<div class="local-sync-banner ok">
+      <div class="local-sync-banner-head">
+        <div><strong>本地自动读取成功：</strong>${esc(report.message || `已同步 ${report.discovered_count} 个账号`)}</div>
+        <button type="button" class="btn btn-sm btn-secondary" onclick="syncAntigravityLocalAccounts(false)">重新扫描</button>
+      </div>
+      ${detailsHtml}
+    </div>`;
+  } else {
+    el.innerHTML = `<div class="local-sync-banner warn">
+      <div class="local-sync-banner-head">
+        <div><strong>未能自动读取本地账号：</strong>${esc(report.message || "未在默认目录找到可用 Access Token，请手动输入相关 Key。")}${accountCount > 0 ? "（当前仍保留账号池中已有账号）" : ""}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-secondary" onclick="syncAntigravityLocalAccounts(true)">重试扫描</button>
+          <button type="button" class="btn btn-sm btn-primary" onclick="openAntigravityAccountModal(null, '未能从本地默认目录自动读取到可用 Access Token，请在此手动输入相关 Key。')">手动输入 Key</button>
+        </div>
+      </div>
+      ${detailsHtml}
+    </div>`;
+  }
+}
+
+async function syncAntigravityLocalAccounts(openManualOnEmpty = true) {
+  const btn = document.getElementById("ag-sync-local-btn");
+  const customDir = (document.getElementById("ag-cfg-local-dir")?.value || "").trim() || null;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "扫描中...";
+  }
+  try {
+    const report = await apiFetch("/api/antigravity/local/sync", {
+      method: "POST",
+      body: JSON.stringify({ local_dir: customDir }),
+    });
+    state.agLocalSyncedOnce = true;
+    state.agLastLocalReport = report;
+    await loadAntigravityPool(true);
+    if (!report.manual_input_required) {
+      showToast(report.message || `已自动同步 ${report.discovered_count} 个本地账号`);
+    } else {
+      showToast(report.message || "未检测到本地可用账号，请手动输入 Key");
+      if (openManualOnEmpty && (!report.accounts || report.accounts.length === 0)) {
+        openAntigravityAccountModal(
+          null,
+          "未在本地默认目录检测到可用 Access Token，请手动输入相关 Key 完成添加。"
+        );
+      }
+    }
+  } catch (err) {
+    showToast("扫描本地目录失败: " + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "扫描本地目录";
+    }
+  }
+}
+
+async function loadAntigravityPool(skipAutoSync = false) {
+  let snap = await apiFetch("/api/antigravity/pool");
+  let cfg = snap.config || {};
+
+  if (!skipAutoSync && cfg.auto_load_local_accounts !== false && !state.agLocalSyncedOnce) {
+    state.agLocalSyncedOnce = true;
+    try {
+      const report = await apiFetch("/api/antigravity/local/sync", {
+        method: "POST",
+        body: JSON.stringify({ local_dir: cfg.local_accounts_dir || null }),
+      });
+      state.agLastLocalReport = report;
+      snap = await apiFetch("/api/antigravity/pool");
+      cfg = snap.config || {};
+    } catch (e) {
+      state.agLastLocalReport = {
+        scanned_sources: [],
+        discovered_count: 0,
+        manual_input_required: true,
+        message: `自动扫描本地目录异常：${e.message}，请重试扫描或手动输入 Key。`,
+      };
+    }
+  }
+
   agPoolCache = snap;
-  const cfg = snap.config || {};
   const sum = snap.summary || {};
   const lowThresh = Number(cfg.low_quota_threshold ?? 0.15);
 
@@ -4068,7 +4301,7 @@ async function loadAntigravityPool() {
     <div class="kpi-card">
       <div class="kpi-label">当前活跃账号</div>
       <div class="kpi-value" style="font-size:17px;">${esc(snap.active_account?.name || "未选中")}</div>
-      <div class="kpi-sub">${snap.active_account ? `剩余 ${(Number(snap.active_account.effective_quota) * 100).toFixed(1)}%` : "添加账号并启用轮换"}</div>
+      <div class="kpi-sub">${snap.active_account ? `剩余 ${(Number(snap.active_account.effective_quota) * 100).toFixed(1)}%` : "自动读取本地目录或手动输入 Key"}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">健康 / 总账号</div>
@@ -4090,11 +4323,20 @@ async function loadAntigravityPool() {
   document.getElementById("ag-cfg-max-attempts").value = cfg.max_failover_attempts ?? 3;
   document.getElementById("ag-cfg-tun-inject").checked = cfg.inject_into_tun_mitm !== false;
   document.getElementById("ag-cfg-auto-sync").checked = cfg.auto_sync_quota_from_responses !== false;
+  const autoLocalEl = document.getElementById("ag-cfg-auto-local");
+  if (autoLocalEl) autoLocalEl.checked = cfg.auto_load_local_accounts !== false;
+  const localDirEl = document.getElementById("ag-cfg-local-dir");
+  if (localDirEl) localDirEl.value = cfg.local_accounts_dir || "";
+
+  const accounts = snap.accounts || [];
+  renderAgLocalStatusBanner(state.agLastLocalReport, accounts.length);
 
   const tbody = document.getElementById("ag-accounts-tbody");
-  const accounts = snap.accounts || [];
   if (!accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">暂无账号，请点击右上角「+ 添加账号」录入多个 Antigravity 账号实现自动轮换。</td></tr>`;
+    const emptyHint = state.agLastLocalReport?.manual_input_required
+      ? `未能从本地默认目录自动读取到可用账号，请点击右上角「手动输入 Key」手动添加。`
+      : `暂无账号，点击右上角「扫描本地目录」自动读取，或「手动输入 Key」添加。`;
+    tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:18px;">${emptyHint}</td></tr>`;
   } else {
     tbody.innerHTML = accounts
       .map((a, i) => {
@@ -4155,8 +4397,11 @@ async function saveAntigravityConfig(e) {
     max_failover_attempts: Math.max(1, Number(document.getElementById("ag-cfg-max-attempts").value) || 3),
     inject_into_tun_mitm: document.getElementById("ag-cfg-tun-inject").checked,
     auto_sync_quota_from_responses: document.getElementById("ag-cfg-auto-sync").checked,
+    auto_load_local_accounts: document.getElementById("ag-cfg-auto-local")?.checked !== false,
+    local_accounts_dir: (document.getElementById("ag-cfg-local-dir")?.value || "").trim() || null,
   };
   await apiFetch("/api/antigravity/config", { method: "PUT", body: JSON.stringify(payload) });
+  state.agLocalSyncedOnce = false;
   showToast("已保存 Antigravity 轮换策略");
   await loadAntigravityPool();
 }
@@ -4192,10 +4437,17 @@ async function clearAntigravitySwitches() {
   await loadAntigravityPool();
 }
 
-function openAntigravityAccountModal(id) {
+function openAntigravityAccountModal(id, fallbackHint = null) {
   const existing = id ? (agPoolCache?.accounts || []).find((a) => a.id === id) : null;
-  document.getElementById("modal-title").textContent = existing ? `编辑账号: ${existing.name}` : "添加 Antigravity 账号";
+  document.getElementById("modal-title").textContent = existing
+    ? `编辑账号: ${existing.name}`
+    : "手动输入 Antigravity 账号 Key";
+  const hintBanner =
+    !existing && fallbackHint
+      ? `<div class="local-sync-banner warn" style="margin-bottom:10px;"><div>${esc(fallbackHint)}</div></div>`
+      : "";
   document.getElementById("modal-body").innerHTML = `
+    ${hintBanner}
     <form id="ag-acct-modal-form" class="settings-form">
       <div class="form-row"><label><span>账号名称</span></label><input id="ag-m-name" required value="${esc(existing?.name || "")}" placeholder="例如 work-account-1" /></div>
       <div class="form-row"><label><span>Email (可选)</span></label><input id="ag-m-email" value="${esc(existing?.email || "")}" placeholder="user@gmail.com" /></div>

@@ -578,3 +578,296 @@ async fn test_manual_switch_token_masking_and_simulation_api() {
     assert_eq!(sim["total_requests"], 10);
     assert!(sim["total_switches"].as_u64().unwrap() >= 2);
 }
+
+fn simple_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_local_auto_discovery_from_state_vscdb_and_idempotent_sync() {
+    let (_gw_dir, _state, app) = make_state();
+    let local_dir = tempdir().unwrap();
+    let vscdb_path = local_dir.path().join("state.vscdb");
+
+    let synthetic_access = "ya29.fake_access_token_vscdb_0123456789abcdef";
+    let synthetic_refresh = "1//fake_refresh_token_vscdb_0123456789abcdef";
+    let proto_blob = format!(
+        "\x0a\x28{}\x12\x28{}\x1a\x10demo@example.com",
+        synthetic_access, synthetic_refresh
+    );
+    let b64_oauth = simple_b64_encode(proto_blob.as_bytes());
+    let auth_status = json!({
+        "name": "Local IDE User",
+        "email": "demo@example.com",
+        "projectId": "proj-local-01"
+    })
+    .to_string();
+
+    {
+        let conn = rusqlite::Connection::open(&vscdb_path).unwrap();
+        conn.execute(
+            "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["antigravityAuthStatus", auth_status],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+            rusqlite::params!["antigravityUnifiedStateSync.oauthToken", b64_oauth],
+        )
+        .unwrap();
+    }
+
+    let (st1, rep1) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/local/sync",
+        Some(json!({
+            "local_dir": vscdb_path.display().to_string(),
+            "only_custom": true
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(rep1["discovered_count"], 1);
+    assert_eq!(rep1["imported_count"], 1);
+    assert_eq!(rep1["updated_count"], 0);
+    assert_eq!(rep1["manual_input_required"], false);
+    assert_eq!(rep1["accounts"][0]["email"], "demo@example.com");
+    assert_eq!(rep1["accounts"][0]["name"], "Local IDE User");
+    assert_eq!(rep1["accounts"][0]["has_access_token"], true);
+    assert_eq!(rep1["accounts"][0]["has_refresh_token"], true);
+
+    let rep1_str = serde_json::to_string(&rep1).unwrap();
+    assert!(!rep1_str.contains(synthetic_access));
+    assert!(!rep1_str.contains(synthetic_refresh));
+
+    // Second sync must be idempotent (updated, not duplicated)
+    let (st2, rep2) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/local/sync",
+        Some(json!({
+            "local_dir": vscdb_path.display().to_string(),
+            "only_custom": true
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(rep2["imported_count"], 0);
+    assert_eq!(rep2["updated_count"], 1);
+    assert_eq!(rep2["accounts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_local_auto_discovery_from_json_directory_and_formats() {
+    let (_gw_dir, _state, app) = make_state();
+    let local_dir = tempdir().unwrap();
+
+    // Format 1: wrapper `{ "accounts": [...] }` including a duplicate by email
+    std::fs::write(
+        local_dir.path().join("accounts.json"),
+        serde_json::to_string_pretty(&json!({
+            "accounts": [
+                {
+                    "name": "primary-work",
+                    "email": "work@example.com",
+                    "access_token": "ya29.fake_work_token_000111222333444555",
+                    "refresh_token": "1//fake_work_refresh_000111222333444555",
+                    "priority": 10
+                },
+                {
+                    "name": "dup-work",
+                    "email": "WORK@example.com",
+                    "access_token": "ya29.fake_work_dup_token_000111222333444"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Format 2: nested `{ "token": { ... } }` single account object
+    std::fs::write(
+        local_dir.path().join("second.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "backup-personal",
+            "email": "personal@example.com",
+            "priority": 20,
+            "token": {
+                "access_token": "ya29.fake_personal_token_999888777666555",
+                "refresh_token": "1//fake_personal_refresh_999888777666555",
+                "expiry_timestamp": 1893456000
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Format 3: top-level array with one entry missing access_token (should be skipped)
+    std::fs::write(
+        local_dir.path().join("oauth_creds.json"),
+        serde_json::to_string_pretty(&json!([
+            {
+                "name": "third-cli",
+                "accessToken": "ya29.fake_cli_token_aaaabbbbccccddddeeee",
+                "projectId": "cli-proj"
+            },
+            {
+                "email": "missing-access@example.com",
+                "refresh_token": "1//only_refresh_token_no_access_token_12345"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (st, rep) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/local/sync",
+        Some(json!({
+            "local_dir": local_dir.path().display().to_string(),
+            "only_custom": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep["discovered_count"], 3);
+    assert_eq!(rep["imported_count"], 3);
+    assert_eq!(rep["skipped_without_access_token"], 1);
+    assert_eq!(rep["manual_input_required"], false);
+    assert_eq!(rep["accounts"].as_array().unwrap().len(), 3);
+    assert_eq!(rep["accounts"][0]["name"], "primary-work");
+    assert_eq!(rep["accounts"][1]["name"], "backup-personal");
+}
+
+#[tokio::test]
+async fn test_local_discovery_missing_or_empty_triggers_manual_fallback() {
+    let (_gw_dir, _state, app) = make_state();
+    let empty_dir = tempdir().unwrap();
+
+    // Only a refresh_token without an access_token -> cannot auto-import -> manual fallback required
+    std::fs::write(
+        empty_dir.path().join("incomplete.json"),
+        json!({
+            "email": "incomplete@example.com",
+            "refresh_token": "1//incomplete_refresh_only_0123456789abcd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (st, rep) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/local/sync",
+        Some(json!({
+            "local_dir": empty_dir.path().display().to_string(),
+            "only_custom": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep["discovered_count"], 0);
+    assert_eq!(rep["imported_count"], 0);
+    assert_eq!(rep["skipped_without_access_token"], 1);
+    assert_eq!(rep["manual_input_required"], true);
+    assert!(!rep["scanned_sources"].as_array().unwrap().is_empty());
+
+    // Manual fallback via POST /api/antigravity/accounts still works seamlessly
+    let (st_add, added) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/accounts",
+        Some(json!({
+            "name": "manual-entry",
+            "access_token": "ya29.manual_fallback_token_0123456789abcdef",
+            "priority": 10
+        })),
+    )
+    .await;
+    assert_eq!(st_add, StatusCode::CREATED);
+    assert_eq!(added["name"], "manual-entry");
+    assert_eq!(added["has_access_token"], true);
+}
+
+#[tokio::test]
+async fn test_local_sync_http_api_never_leaks_raw_tokens() {
+    let (_gw_dir, _state, app) = make_state();
+    let local_dir = tempdir().unwrap();
+    let raw_access = "ya29.ultra_secret_local_access_token_xyz987654";
+    let raw_refresh = "1//ultra_secret_local_refresh_token_xyz987654";
+
+    std::fs::write(
+        local_dir.path().join("creds.json"),
+        json!({
+            "name": "secret-check",
+            "email": "secret@example.com",
+            "access_token": raw_access,
+            "refresh_token": raw_refresh
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let encoded_dir = local_dir
+        .path()
+        .display()
+        .to_string()
+        .replace('\\', "%5C")
+        .replace(':', "%3A")
+        .replace(' ', "%20");
+    let (st_status, status_val) = api_json(
+        &app,
+        "GET",
+        &format!("/api/antigravity/local/status?local_dir={encoded_dir}&only_custom=true"),
+        None,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(status_val["discovered_count"], 1);
+    assert_eq!(status_val["manual_input_required"], false);
+    let status_text = serde_json::to_string(&status_val).unwrap();
+    assert!(!status_text.contains(raw_access));
+    assert!(!status_text.contains(raw_refresh));
+
+    let (st_sync, sync_val) = api_json(
+        &app,
+        "POST",
+        "/api/antigravity/local/sync",
+        Some(json!({
+            "local_dir": local_dir.path().display().to_string(),
+            "only_custom": true
+        })),
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK);
+    let sync_text = serde_json::to_string(&sync_val).unwrap();
+    assert!(!sync_text.contains(raw_access));
+    assert!(!sync_text.contains(raw_refresh));
+}

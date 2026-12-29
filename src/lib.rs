@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod antigravity_local;
 pub mod antigravity_pool;
 pub mod attribution;
 pub mod config;
@@ -268,6 +269,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/antigravity/simulate",
             post(admin::simulate_antigravity_rotation_handler),
+        )
+        .route(
+            "/api/antigravity/local/status",
+            get(admin::antigravity_local_status_handler),
+        )
+        .route(
+            "/api/antigravity/local/sync",
+            post(admin::antigravity_local_sync_handler),
         );
 
     let dashboard_router = Router::new()

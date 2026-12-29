@@ -959,6 +959,12 @@ pub struct AntigravityRotationConfig {
     /// Currently sticky-active account ID in the rotation pool.
     #[serde(default)]
     pub active_account_id: Option<String>,
+    /// Automatically discover and load Antigravity accounts from default local directories on startup / view open.
+    #[serde(default = "default_true")]
+    pub auto_load_local_accounts: bool,
+    /// Optional custom local directory or file path for auto-loading Antigravity accounts (empty = built-in defaults).
+    #[serde(default)]
+    pub local_accounts_dir: Option<String>,
 }
 
 impl Default for AntigravityRotationConfig {
@@ -976,6 +982,8 @@ impl Default for AntigravityRotationConfig {
             auto_sync_quota_from_responses: true,
             quota_decay_per_request_estimate: 0.0,
             active_account_id: None,
+            auto_load_local_accounts: true,
+            local_accounts_dir: None,
         }
     }
 }
@@ -1174,4 +1182,47 @@ pub struct AntigravitySimulationReport {
     pub total_switches: usize,
     pub steps: Vec<AntigravitySimulationStep>,
     pub final_quotas: Vec<(String, f64, String)>,
+}
+
+/// Diagnostic status for a single local directory or file inspected for Antigravity credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalDiscoverySourceStatus {
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+    pub accounts_found: usize,
+    pub error: Option<String>,
+}
+
+/// Request body for `POST /api/antigravity/local/sync`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LocalAccountSyncRequest {
+    pub local_dir: Option<String>,
+    #[serde(default)]
+    pub only_custom: bool,
+}
+
+/// Read-only inspection status returned by `GET /api/antigravity/local/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAccountDiscoveryStatus {
+    pub scanned_sources: Vec<LocalDiscoverySourceStatus>,
+    pub discovered_count: usize,
+    pub skipped_without_access_token: usize,
+    pub manual_input_required: bool,
+    pub message: String,
+    pub custom_dir: Option<String>,
+}
+
+/// Sync result returned by `POST /api/antigravity/local/sync`.
+/// Never contains raw OAuth access tokens or refresh tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAccountSyncReport {
+    pub scanned_sources: Vec<LocalDiscoverySourceStatus>,
+    pub discovered_count: usize,
+    pub imported_count: usize,
+    pub updated_count: usize,
+    pub skipped_without_access_token: usize,
+    pub manual_input_required: bool,
+    pub message: String,
+    pub accounts: Vec<AntigravityAccount>,
 }

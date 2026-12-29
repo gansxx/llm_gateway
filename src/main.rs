@@ -90,6 +90,36 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
 
+    // Auto-discover Antigravity accounts from local default directories on startup
+    if let Ok(ag_cfg) = db.run(|conn| queries::get_antigravity_rotation_config(conn)).await {
+        if ag_cfg.auto_load_local_accounts {
+            match state
+                .antigravity_pool
+                .sync_local_accounts(&state.db, None, false)
+                .await
+            {
+                Ok(report) => {
+                    if report.discovered_count > 0 {
+                        tracing::info!(
+                            "Antigravity local auto-load succeeded: discovered={}, imported={}, updated={}",
+                            report.discovered_count,
+                            report.imported_count,
+                            report.updated_count
+                        );
+                    } else {
+                        tracing::info!(
+                            "Antigravity local auto-load found no usable access token (skipped={}); manual key input available in Dashboard.",
+                            report.skipped_without_access_token
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Antigravity local auto-load skipped due to error: {e}");
+                }
+            }
+        }
+    }
+
     if should_auto_start_tun && (!auto_tun_mode.eq_ignore_ascii_case("system") || is_elevated_admin()) {
         let req = TunStartRequest {
             mode: Some(auto_tun_mode.clone()),

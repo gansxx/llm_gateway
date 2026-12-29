@@ -1301,7 +1301,9 @@ pub async fn help_handler(
             { "method": "POST", "path": "/api/antigravity/accounts/:id/reset-cooldown", "description": "Clear 429 / error cooldown for an account" },
             { "method": "POST", "path": "/api/antigravity/rotate", "description": "Force rotation to the next healthy account" },
             { "method": "GET/DELETE", "path": "/api/antigravity/switches", "description": "List or clear account switch audit events" },
-            { "method": "POST", "path": "/api/antigravity/simulate", "description": "Run an isolated in-memory simulation of low-quota auto-rotation and 429 failover" }
+            { "method": "POST", "path": "/api/antigravity/simulate", "description": "Run an isolated in-memory simulation of low-quota auto-rotation and 429 failover" },
+            { "method": "GET", "path": "/api/antigravity/local/status", "description": "Read-only scan status for local default/custom Antigravity account directories (never leaks raw tokens)" },
+            { "method": "POST", "path": "/api/antigravity/local/sync", "description": "Auto-discover and upsert Antigravity accounts from local default directories (reports manual_input_required when none found)" }
         ]
     });
 
@@ -1602,5 +1604,38 @@ pub async fn simulate_antigravity_rotation_handler(
     Json(input): Json<AntigravitySimulationInput>,
 ) -> Result<Json<AntigravitySimulationReport>, GatewayError> {
     let report = state.antigravity_pool.run_simulation(&input);
+    Ok(Json(report))
+}
+
+#[derive(Deserialize, Default)]
+pub struct LocalDiscoveryQuery {
+    pub local_dir: Option<String>,
+    pub only_custom: Option<bool>,
+}
+
+pub async fn antigravity_local_status_handler(
+    State(state): State<AppState>,
+    Query(q): Query<LocalDiscoveryQuery>,
+) -> Result<Json<LocalAccountDiscoveryStatus>, GatewayError> {
+    let status = state
+        .antigravity_pool
+        .inspect_local_accounts(
+            &state.db,
+            q.local_dir.as_deref(),
+            q.only_custom.unwrap_or(false),
+        )
+        .await?;
+    Ok(Json(status))
+}
+
+pub async fn antigravity_local_sync_handler(
+    State(state): State<AppState>,
+    body: Option<Json<LocalAccountSyncRequest>>,
+) -> Result<Json<LocalAccountSyncReport>, GatewayError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let report = state
+        .antigravity_pool
+        .sync_local_accounts(&state.db, req.local_dir.as_deref(), req.only_custom)
+        .await?;
     Ok(Json(report))
 }

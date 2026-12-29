@@ -5,11 +5,12 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::antigravity_local::discover_local_accounts;
 use crate::db::models::{
     AntigravityAccount, AntigravityAccountInternal, AntigravityPoolSnapshot,
     AntigravityPoolSummary, AntigravityRotationConfig, AntigravitySimulationInput,
     AntigravitySimulationReport, AntigravitySimulationStep, AntigravitySwitchEvent,
-    UpdateAntigravityQuotaInput,
+    LocalAccountDiscoveryStatus, LocalAccountSyncReport, UpdateAntigravityQuotaInput,
 };
 use crate::db::queries::{self, AntigravityAccountRuntimeUpdate};
 use crate::db::Database;
@@ -1383,5 +1384,153 @@ impl AntigravityPoolManager {
             steps,
             final_quotas,
         }
+    }
+
+    /// Read-only inspection of default/custom local directories for Antigravity accounts.
+    pub async fn inspect_local_accounts(
+        &self,
+        db: &Database,
+        custom_dir: Option<&str>,
+        only_custom: bool,
+    ) -> Result<LocalAccountDiscoveryStatus, GatewayError> {
+        let cfg = db
+            .run(|conn| queries::get_antigravity_rotation_config(conn))
+            .await?;
+        let effective_dir = custom_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if only_custom {
+                    None
+                } else {
+                    cfg.local_accounts_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }
+            });
+
+        let dir_for_scan = effective_dir.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            discover_local_accounts(dir_for_scan.as_deref(), only_custom)
+        })
+        .await
+        .map_err(|e| GatewayError::InternalError(format!("Local account scan failed: {e}")))?;
+
+        let discovered_count = scan.accounts.len();
+        let existing_count = db
+            .run(|conn| Ok(queries::list_antigravity_accounts(conn)?.len()))
+            .await?;
+        let manual_input_required = discovered_count == 0;
+        let message = if discovered_count > 0 {
+            format!("已从本地默认目录检测到 {discovered_count} 个可用 Antigravity 账号")
+        } else if scan.skipped_without_access_token > 0 {
+            format!(
+                "检测到 {} 条本地记录但缺少可用 Access Token，无法自动导入，请手动输入相关 Key",
+                scan.skipped_without_access_token
+            )
+        } else if existing_count > 0 {
+            "本地默认目录未发现新账号，当前继续使用账号池中已有账号；如需新增请手动输入 Key".to_string()
+        } else {
+            "未在本地默认目录检测到可用 Antigravity 账号，请手动输入相关 Key".to_string()
+        };
+
+        Ok(LocalAccountDiscoveryStatus {
+            scanned_sources: scan.sources,
+            discovered_count,
+            skipped_without_access_token: scan.skipped_without_access_token,
+            manual_input_required,
+            message,
+            custom_dir: effective_dir,
+        })
+    }
+
+    /// Discover Antigravity accounts from local default/custom directories and upsert into SQLite.
+    /// Existing account priorities, enabled flags, live quotas, and usage counters are preserved.
+    pub async fn sync_local_accounts(
+        &self,
+        db: &Database,
+        custom_dir: Option<&str>,
+        only_custom: bool,
+    ) -> Result<LocalAccountSyncReport, GatewayError> {
+        let cfg = db
+            .run(|conn| queries::get_antigravity_rotation_config(conn))
+            .await?;
+        let effective_dir = custom_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if only_custom {
+                    None
+                } else {
+                    cfg.local_accounts_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }
+            });
+
+        let scan = tokio::task::spawn_blocking(move || {
+            discover_local_accounts(effective_dir.as_deref(), only_custom)
+        })
+        .await
+        .map_err(|e| GatewayError::InternalError(format!("Local account scan failed: {e}")))?;
+
+        let discovered_count = scan.accounts.len();
+        let skipped = scan.skipped_without_access_token;
+        let scanned_sources = scan.sources;
+        let inputs: Vec<_> = scan
+            .accounts
+            .into_iter()
+            .map(|a| a.into_create_input())
+            .collect();
+
+        let (imported_count, updated_count, accounts) = db
+            .run(move |conn| {
+                let mut imported = 0usize;
+                let mut updated = 0usize;
+                for inp in &inputs {
+                    let (_, is_new) = queries::upsert_antigravity_account_from_local(conn, inp)?;
+                    if is_new {
+                        imported += 1;
+                    } else {
+                        updated += 1;
+                    }
+                }
+                let list = queries::list_antigravity_accounts(conn)?;
+                Ok((imported, updated, list))
+            })
+            .await?;
+
+        let manual_input_required = discovered_count == 0;
+        let message = if discovered_count > 0 {
+            format!(
+                "已从本地目录自动同步 {discovered_count} 个账号（新增 {imported_count}，更新 {updated_count}）"
+            )
+        } else if skipped > 0 {
+            format!(
+                "检测到 {skipped} 条本地记录但缺少可用 Access Token，无法自动导入，请手动输入相关 Key"
+            )
+        } else if !accounts.is_empty() {
+            "本地默认目录未发现可自动读取的账号，当前保留已有账号；如需新增请手动输入 Key"
+                .to_string()
+        } else {
+            "无法从本地默认目录自动读取 Antigravity 账号，请手动输入相关 Key".to_string()
+        };
+
+        Ok(LocalAccountSyncReport {
+            scanned_sources,
+            discovered_count,
+            imported_count,
+            updated_count,
+            skipped_without_access_token: skipped,
+            manual_input_required,
+            message,
+            accounts,
+        })
     }
 }

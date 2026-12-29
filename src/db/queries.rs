@@ -3372,6 +3372,12 @@ pub fn update_antigravity_rotation_config(
             cfg.active_account_id = prev.active_account_id;
         }
     }
+    cfg.local_accounts_dir = cfg
+        .local_accounts_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     save_antigravity_rotation_config_raw(conn, &cfg)
 }
 
@@ -3697,6 +3703,129 @@ pub fn update_antigravity_account(
     )?;
 
     Ok(get_antigravity_account_internal(conn, &actual_id)?.map(|i| i.account))
+}
+
+pub fn upsert_antigravity_account_from_local(
+    conn: &mut Connection,
+    input: &CreateAntigravityAccountInput,
+) -> Result<(AntigravityAccount, bool), GatewayError> {
+    let token = input.access_token.trim();
+    if token.is_empty() {
+        return Err(GatewayError::BadRequest(
+            "access_token cannot be empty".to_string(),
+        ));
+    }
+    let email_norm = input
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let name_trimmed = input.name.trim();
+
+    let all = list_antigravity_accounts_internal(conn)?;
+
+    // Match existing account: 1) LOWER(email), 2) exact access_token, 3) name (local-imported only)
+    let matched = all
+        .iter()
+        .find(|item| {
+            if let (Some(ref want), Some(ref got)) = (&email_norm, &item.account.email) {
+                got.trim().eq_ignore_ascii_case(want)
+            } else {
+                false
+            }
+        })
+        .or_else(|| all.iter().find(|item| item.access_token.trim() == token))
+        .or_else(|| {
+            if name_trimmed.is_empty() {
+                return None;
+            }
+            all.iter().find(|item| {
+                item.account.name.eq_ignore_ascii_case(name_trimmed)
+                    && item
+                        .account
+                        .notes
+                        .as_deref()
+                        .map(|n| n.starts_with("local:"))
+                        .unwrap_or(false)
+            })
+        })
+        .cloned();
+
+    if let Some(existing) = matched {
+        let now = Utc::now().to_rfc3339();
+        let email = input
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.account.email);
+        let project_id = input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.account.project_id);
+        let refresh_token = input
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.refresh_token);
+        let token_expires_at = input
+            .token_expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.account.token_expires_at);
+        let notes = input
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.account.notes);
+
+        // Preserve priority, enabled, total_requests, total_switches_in, and live quota!
+        conn.execute(
+            "UPDATE antigravity_accounts
+             SET email = ?2, project_id = ?3, access_token = ?4,
+                 refresh_token = ?5, token_expires_at = ?6,
+                 notes = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![
+                existing.account.id,
+                email,
+                project_id,
+                token,
+                refresh_token,
+                token_expires_at,
+                notes,
+                now,
+            ],
+        )?;
+        let updated = get_antigravity_account_internal(conn, &existing.account.id)?
+            .expect("updated local antigravity account")
+            .account;
+        return Ok((updated, false));
+    }
+
+    let next_priority = all
+        .iter()
+        .map(|a| a.account.priority)
+        .max()
+        .map(|p| p + 10)
+        .unwrap_or(10);
+    let mut create_inp = input.clone();
+    if create_inp.priority <= 0 {
+        create_inp.priority = next_priority;
+    }
+    let created = create_antigravity_account(conn, &create_inp)?;
+    Ok((created, true))
 }
 
 pub fn delete_antigravity_account(conn: &mut Connection, id: &str) -> Result<bool, GatewayError> {
