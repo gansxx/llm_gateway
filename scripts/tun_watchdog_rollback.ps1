@@ -59,31 +59,20 @@ function Invoke-TunRollback([string]$reason) {
         Write-WatchdogLog "Removed remaining NetRoute entries on '$InterfaceName'."
     }
 
-    # 3. Restore sing-box TUN Forwarding -> Enabled (both ActiveStore & PersistentStore to heal legacy poisoning)
-    #    and 0.0.0.0/0 RouteMetric -> 0 (ActiveStore), then clean up rollback journal file.
-    $sbIfs = Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-        Where-Object { $_.InterfaceAlias -like "*sing*" }
-    foreach ($si in $sbIfs) {
-        if ($si.Forwarding -ne "Enabled") {
-            netsh interface ipv4 set interface $si.InterfaceIndex forwarding=enabled store=active 2>$null | Out-Null
-            Set-NetIPInterface -InterfaceIndex $si.InterfaceIndex -AddressFamily IPv4 -Forwarding Enabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue
-            Write-WatchdogLog "Restored $($si.InterfaceAlias) (ifIndex=$($si.InterfaceIndex)) ActiveStore Forwarding -> Enabled."
-        }
-        $pIf = Get-NetIPInterface -InterfaceIndex $si.InterfaceIndex -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pIf -and $pIf.Forwarding -ne "Enabled") {
-            netsh interface ipv4 set interface $si.InterfaceIndex forwarding=enabled store=persistent 2>$null | Out-Null
-            Set-NetIPInterface -InterfaceIndex $si.InterfaceIndex -AddressFamily IPv4 -Forwarding Enabled -PolicyStore PersistentStore -ErrorAction SilentlyContinue
-            Write-WatchdogLog "Healed $($si.InterfaceAlias) (ifIndex=$($si.InterfaceIndex)) PersistentStore Forwarding -> Enabled."
-        }
-        $sbRoute = Get-NetRoute -InterfaceIndex $si.InterfaceIndex -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($sbRoute -and $sbRoute.RouteMetric -ne 0) {
-            Set-NetRoute -InterfaceIndex $si.InterfaceIndex -DestinationPrefix "0.0.0.0/0" -RouteMetric 0 -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
-            Write-WatchdogLog "Restored $($si.InterfaceAlias) (ifIndex=$($si.InterfaceIndex)) 0.0.0.0/0 RouteMetric -> 0."
-        }
-    }
-
+    # 3. Restore ActiveStore IPv4 Forwarding if the rollback journal recorded temporarily scoping
+    #    an upstream TUN interface index (vendor-agnostic; NEVER touches PersistentStore or name patterns).
     $JournalFile = Join-Path $PSScriptRoot "..\data\tun_rollback_state.json"
     if (Test-Path $JournalFile) {
+        try {
+            $j = Get-Content -Path $JournalFile -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($null -ne $j.temporarily_disabled_forwarding_if_index) {
+                $upIdx = [int]$j.temporarily_disabled_forwarding_if_index
+                netsh interface ipv4 set interface $upIdx forwarding=enabled store=active 2>$null | Out-Null
+                Write-WatchdogLog "Restored ActiveStore Forwarding -> Enabled for upstream TUN ifIndex=$upIdx from journal."
+            }
+        } catch {
+            Write-WatchdogLog "Could not parse rollback journal: $($_.Exception.Message)"
+        }
         Remove-Item -Force -Path $JournalFile -ErrorAction SilentlyContinue
         Write-WatchdogLog "Removed rollback journal ($JournalFile)."
     }

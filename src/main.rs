@@ -77,15 +77,17 @@ async fn main() -> anyhow::Result<()> {
     let win_ctrl_installed = install_windows_ctrl_handler(Arc::new(move |ctrl_type, is_force_close| {
         if is_force_close {
             tracing::warn!(
-                "Windows console close/logoff/shutdown signal ({ctrl_type}) received; rolling back TUN routes synchronously..."
+                "Windows console close/logoff/shutdown signal ({ctrl_type}) received; rolling back llm-gw-tun routes synchronously..."
             );
-            let _ = tun_for_ctrl.stop();
         } else {
             tracing::info!(
-                "Windows console signal ({ctrl_type}) received; initiating protected graceful shutdown & TUN rollback..."
+                "Windows console signal ({ctrl_type}) received; rolling back llm-gw-tun routes synchronously and initiating graceful shutdown..."
             );
         }
-        notify_for_ctrl.notify_waiters();
+        // Rollback is now in-process Win32 + detached netsh (no PowerShell, zero foreign interface edits),
+        // completing in ~50-250ms so we run it synchronously on ALL console signals before OS teardown.
+        let _ = tun_for_ctrl.stop();
+        notify_for_ctrl.notify_one();
     }));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

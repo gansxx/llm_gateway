@@ -2590,8 +2590,8 @@ async function loadTunView() {
               <td>${
                 iface.kind === "llm_gateway_tun"
                   ? `<span class="badge badge-purple">LLM Gateway TUN (最高优先)</span>`
-                  : iface.kind === "sing_box_tun"
-                  ? `<span class="badge badge-blue">sing-box TUN (下一层)</span>`
+                  : iface.kind === "upstream_tun" || iface.kind === "sing_box_tun"
+                  ? `<span class="badge badge-blue">上游 VPN / TUN (下一层)</span>`
                   : iface.kind === "physical_nic"
                   ? `<span class="badge badge-teal">物理网卡 (防回环出口)</span>`
                   : `<span class="badge badge-gray">Loopback</span>`
@@ -2769,7 +2769,7 @@ async function saveTunConfig(e) {
   cfg.sing_box_compat.strict_anti_loop = document.getElementById("tun-cfg-antiloop").checked;
 
   await apiFetch("/api/tun/config", { method: "PUT", body: JSON.stringify(cfg) });
-  showToast("TUN 与 sing-box 兼容配置已保存");
+  showToast("TUN 路由与防回环配置已保存");
   await loadTunView();
 }
 
@@ -2806,7 +2806,7 @@ function openTunRuleModal(ruleId) {
       <div class="form-row"><label>路由动作</label>
         <select id="tr-action">
           <option value="capture" ${existing?.action === "capture" || !existing ? "selected" : ""}>capture (捕获进入 LLM 网关并记录日志)</option>
-          <option value="direct_next_hop" ${existing?.action === "direct_next_hop" ? "selected" : ""}>direct_next_hop (直连下一层 sing-box / 物理网卡)</option>
+          <option value="direct_next_hop" ${existing?.action === "direct_next_hop" ? "selected" : ""}>direct_next_hop (直连下一层 VPN TUN / 物理网卡)</option>
           <option value="bypass_physical" ${existing?.action === "bypass_physical" ? "selected" : ""}>bypass_physical (强制直出物理网卡防回环)</option>
           <option value="block" ${existing?.action === "block" ? "selected" : ""}>block (拦截)</option>
         </select>

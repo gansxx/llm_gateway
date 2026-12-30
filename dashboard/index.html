@@ -592,7 +592,7 @@
               <div class="card-header">
                 <div>
                   <h3>本地 TUN 捕获引擎与状态 (Plan 2: Base URL 优先 + TUN 选择性 MITM 兜底)</h3>
-                  <p class="muted text-xs">支持高优先级兼容 sing-box TUN 并自动防回环；隔离沙箱模拟请前往「测试与杂项」</p>
+                  <p class="muted text-xs">与上游 VPN TUN / 物理网卡零侵入解耦并自动防回环；隔离沙箱模拟请前往「测试与杂项」</p>
                 </div>
                 <div class="tun-action-bar">
                   <span id="tun-state-badge" class="badge badge-gray">已停止</span>
@@ -646,7 +646,7 @@
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3>sing-box TUN 共存优先级 &amp; 防回环配置</h3>
+                  <h3>上游 VPN / 出口兼容优先级 &amp; 防回环配置</h3>
                   <p id="tun-priority-note" class="muted text-xs"></p>
                 </div>
               </div>
@@ -655,7 +655,7 @@
                 <div class="form-row">
                   <label>
                     <span>路由抢占策略 (Route Strategy)</span>
-                    <small class="muted">split_prefix_override 使用 /2 路由 + Metric 1 严格优先于 sing-box 的 /1 与 /0</small>
+                    <small class="muted">split_prefix_override 使用 /2 分片路由 + Metric 1 严格优先于 /1 与 /0，绝不修改上游 VPN 网卡</small>
                   </label>
                   <select id="tun-cfg-strategy">
                     <option value="split_prefix_override">split_prefix_override (/2 + Metric 1, 推荐)</option>

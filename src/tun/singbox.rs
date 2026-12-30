@@ -3,14 +3,14 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 use crate::db::models::TunConfig;
-use crate::routing::pattern_matches;
 use crate::tun::packet::ipv4_matches_cidr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceKind {
     LlmGatewayTun,
-    SingBoxTun,
+    #[serde(rename = "upstream_tun", alias = "sing_box_tun")]
+    UpstreamTun,
     PhysicalNic,
     Loopback,
 }
@@ -39,13 +39,17 @@ pub struct NetworkInterfaceInfo {
 /// Resolved next-hop target for non-captured flows or LLM Gateway upstream dials.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedNextHop {
-    /// "proxy_chain" | "sing_box_tun" | "physical_nic"
+    /// "proxy_chain" | "upstream_tun" | "physical_nic"
     pub kind: String,
     pub target: String,
     pub interface_name: Option<String>,
     pub if_index: Option<u32>,
     #[serde(default)]
+    pub source_ipv4: Option<String>,
+    #[serde(default)]
     pub fallback_if_index: Option<u32>,
+    #[serde(default)]
+    pub fallback_source_ipv4: Option<String>,
     pub reason: String,
 }
 
@@ -95,7 +99,7 @@ pub fn build_default_sandbox_interfaces() -> Vec<NetworkInterfaceInfo> {
         NetworkInterfaceInfo {
             name: "sing-tun".to_string(),
             if_index: 31,
-            kind: InterfaceKind::SingBoxTun,
+            kind: InterfaceKind::UpstreamTun,
             ipv4: "172.19.0.1".to_string(),
             prefix_len: 30,
             metric: 10,
@@ -169,18 +173,22 @@ pub fn compute_route_plan_with_effective_proxy(
     effective_proxy_url: Option<&str>,
     proxy_reachable: bool,
 ) -> (NetworkInterfaceInfo, TunRoutePlan) {
-    // Detect sing-box TUN interface if present
-    let sing_box_if = if cfg.sing_box_compat.detect_sing_box_tun {
-        existing_interfaces.iter().find(|iface| {
-            iface.kind == InterfaceKind::SingBoxTun
-                || (iface.kind != InterfaceKind::LlmGatewayTun
-                    && iface.kind != InterfaceKind::Loopback
-                    && cfg
-                        .sing_box_compat
-                        .sing_box_interface_patterns
-                        .iter()
-                        .any(|pat| pattern_matches(pat, &iface.name)))
-        })
+    // Detect any upstream VPN / TUN interface generically from OS interface kind (never assuming
+    // a specific vendor name like `sing-tun` exists). Pick the lowest-metric upstream TUN if multiple.
+    let upstream_tun_if = if cfg.sing_box_compat.detect_sing_box_tun {
+        existing_interfaces
+            .iter()
+            .filter(|iface| iface.kind == InterfaceKind::UpstreamTun)
+            .min_by_key(|iface| {
+                let best_route_metric = iface
+                    .routes
+                    .iter()
+                    .filter(|r| r.prefix_len <= 1)
+                    .map(|r| r.metric)
+                    .min()
+                    .unwrap_or(iface.metric);
+                (best_route_metric, iface.metric)
+            })
     } else {
         None
     };
@@ -211,37 +219,27 @@ pub fn compute_route_plan_with_effective_proxy(
         });
 
     // Next-hop resolution for non-captured (DIRECT_NEXT_HOP) traffic
-    let next_hop_for_direct =
-        resolve_direct_next_hop(cfg, sing_box_if, physical_if, effective_proxy_url, proxy_reachable);
+    let next_hop_for_direct = resolve_direct_next_hop(
+        cfg,
+        upstream_tun_if,
+        physical_if,
+        effective_proxy_url,
+        proxy_reachable,
+    );
 
-    // On Windows pure-TUN sing-box coexistence (IP_UNICAST_IF -> singbox_tun using 0.0.0.0/0),
-    // equal-prefix 0.0.0.0/0 metric stacking (llm-gw-tun metric=1 < singbox_tun metric=10 < physical 35)
-    // avoids LPM (/2 > /0) overriding IP_UNICAST_IF!
-    let sing_box_uses_slash_zero = sing_box_if
-        .map(|sb| !sb.routes.iter().any(|r| r.prefix_len > 0))
-        .unwrap_or(false);
-    let use_equal_prefix_stacking =
-        next_hop_for_direct.kind == "sing_box_tun" && sing_box_uses_slash_zero;
-
-    let effective_metric = if use_equal_prefix_stacking {
-        cfg.interface_metric.min(1).max(1)
-    } else {
-        match sing_box_if {
-            Some(sb) => cfg.interface_metric.min(sb.metric.saturating_sub(1).max(1)),
-            None => cfg.interface_metric.max(1),
-        }
+    // NEVER rewrite `split_prefix_override` into `0.0.0.0/0` (`metric_only`)!
+    // Installing `/2` split routes avoids interfering with third-party VPN `0.0.0.0/0` default-interface
+    // monitors (e.g. NotifyRouteChange2) and eliminates ANY need to mutate foreign VPN adapter metrics
+    // or IPv4 Forwarding settings.
+    let effective_metric = match upstream_tun_if {
+        Some(ut) => cfg.interface_metric.min(ut.metric.saturating_sub(1).max(1)).max(1),
+        None => cfg.interface_metric.max(1),
     };
 
     let llm_if_index = 99u32;
     let tun_gw = derive_peer_ipv4(&cfg.tun_ipv4);
 
-    let effective_strategy = if use_equal_prefix_stacking && cfg.route_strategy == "split_prefix_override" {
-        "metric_only"
-    } else {
-        cfg.route_strategy.as_str()
-    };
-
-    let installed_routes: Vec<VirtualRouteEntry> = match effective_strategy {
+    let installed_routes: Vec<VirtualRouteEntry> = match cfg.route_strategy.as_str() {
         "metric_only" => vec![VirtualRouteEntry {
             destination_cidr: "0.0.0.0/0".to_string(),
             prefix_len: 0,
@@ -268,7 +266,8 @@ pub fn compute_route_plan_with_effective_proxy(
         })
         .collect(),
         _ => {
-            // "split_prefix_override" (default): /2 routes beat sing-box's /1 and physical /0 via LPM!
+            // "split_prefix_override" (default): /2 routes beat /1 and /0 routes via LPM
+            // without injecting any 0.0.0.0/0 default route or mutating upstream VPN adapters!
             vec!["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"]
                 .into_iter()
                 .map(|cidr| VirtualRouteEntry {
@@ -295,18 +294,6 @@ pub fn compute_route_plan_with_effective_proxy(
 
     // Simulate OS routing table lookup for a public LLM endpoint IP (e.g. 104.18.32.47)
     let mut combined: Vec<NetworkInterfaceInfo> = existing_interfaces.to_vec();
-    if use_equal_prefix_stacking {
-        for iface in &mut combined {
-            if iface.kind == InterfaceKind::SingBoxTun {
-                iface.metric = 10;
-                for r in &mut iface.routes {
-                    if r.destination_cidr == "0.0.0.0/0" {
-                        r.metric = 10;
-                    }
-                }
-            }
-        }
-    }
     combined.push(llm_iface.clone());
     let sample_public_ip = Ipv4Addr::new(104, 18, 32, 47);
     let winning = resolve_winning_route(sample_public_ip, &combined);
@@ -315,16 +302,13 @@ pub fn compute_route_plan_with_effective_proxy(
         .map(|r| r.interface_name == cfg.interface_name)
         .unwrap_or(false);
 
-    let priority_verification_note = match (&winning, sing_box_if) {
-        (Some(w), Some(sb)) if w.interface_name == cfg.interface_name => {
-            let sb_effective_metric = if use_equal_prefix_stacking { 10 } else { sb.metric };
-            format!(
-                "已验证：{} (/{}, metric={}) 优先于 {} (metric={}) 捕获公网流量",
-                w.interface_name, w.prefix_len, w.metric, sb.name, sb_effective_metric
-            )
-        }
+    let priority_verification_note = match (&winning, upstream_tun_if) {
+        (Some(w), Some(ut)) if w.interface_name == cfg.interface_name => format!(
+            "已验证：{} (/{}, metric={}) 优先于上游 TUN {} (metric={}) 捕获公网流量（零侵入，不修改上游网卡配置）",
+            w.interface_name, w.prefix_len, w.metric, ut.name, ut.metric
+        ),
         (Some(w), None) if w.interface_name == cfg.interface_name => format!(
-            "已验证：{} (/{}, metric={}) 为最高优先级捕获网卡",
+            "已验证：{} (/{}, metric={}) 为最高优先级捕获网卡（未检测到上游 VPN TUN，已自动使用物理网卡/本地代理作为下一跳）",
             w.interface_name, w.prefix_len, w.metric
         ),
         (Some(w), _) => format!(
@@ -334,22 +318,26 @@ pub fn compute_route_plan_with_effective_proxy(
         (None, _) => "未匹配到有效路由".to_string(),
     };
 
-    // Next-hop resolution for Anti-Loop (sing-box.exe / self-PID) traffic: ALWAYS physical NIC
+    // Next-hop resolution for Anti-Loop (VPN/proxy daemon / self-PID) traffic: ALWAYS physical NIC
     let next_hop_for_anti_loop = match physical_if {
         Some(phys) => ResolvedNextHop {
             kind: "physical_nic".to_string(),
             target: format!("{} (if_index={}, ip={})", phys.name, phys.if_index, phys.ipv4),
             interface_name: Some(phys.name.clone()),
             if_index: Some(phys.if_index),
+            source_ipv4: Some(phys.ipv4.clone()),
             fallback_if_index: Some(phys.if_index),
-            reason: "防回环强制绑定物理网卡 (IP_UNICAST_IF)，避免 sing-box 或网关自身流量再次进入 TUN".to_string(),
+            fallback_source_ipv4: Some(phys.ipv4.clone()),
+            reason: "防回环强制绑定物理网卡源 IP 与 IP_UNICAST_IF，避免 VPN 守护进程或网关自身流量再次进入 TUN".to_string(),
         },
         None => ResolvedNextHop {
             kind: "physical_nic".to_string(),
             target: "default-physical-nic".to_string(),
             interface_name: None,
             if_index: None,
+            source_ipv4: None,
             fallback_if_index: None,
+            fallback_source_ipv4: None,
             reason: "防回环强制直出物理网卡".to_string(),
         },
     };
@@ -411,10 +399,10 @@ pub fn compute_route_plan_with_effective_proxy(
         llm_tun_metric: effective_metric,
         route_strategy: cfg.route_strategy.clone(),
         installed_routes,
-        sing_box_detected: sing_box_if.is_some(),
-        sing_box_interface: sing_box_if.map(|s| s.name.clone()),
-        sing_box_if_index: sing_box_if.map(|s| s.if_index),
-        sing_box_metric: sing_box_if.map(|s| s.metric),
+        sing_box_detected: upstream_tun_if.is_some(),
+        sing_box_interface: upstream_tun_if.map(|s| s.name.clone()),
+        sing_box_if_index: upstream_tun_if.map(|s| s.if_index),
+        sing_box_metric: upstream_tun_if.map(|s| s.metric),
         physical_interface: physical_if.map(|p| p.name.clone()),
         physical_if_index: physical_if.map(|p| p.if_index),
         priority_verified,
@@ -431,7 +419,7 @@ pub fn compute_route_plan_with_effective_proxy(
 
 fn resolve_direct_next_hop(
     cfg: &TunConfig,
-    sing_box_if: Option<&NetworkInterfaceInfo>,
+    upstream_tun_if: Option<&NetworkInterfaceInfo>,
     physical_if: Option<&NetworkInterfaceInfo>,
     effective_proxy_url: Option<&str>,
     proxy_reachable: bool,
@@ -441,13 +429,15 @@ fn resolve_direct_next_hop(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Real outbound fallback interface index (NEVER Loopback Some(1)!)
-    let real_if = sing_box_if
+    // Real outbound fallback interface index & source IPv4 (NEVER Loopback Some(1)!)
+    let real_if = upstream_tun_if
         .map(|s| s.if_index)
         .or_else(|| physical_if.map(|p| p.if_index));
+    let real_src_ip = upstream_tun_if
+        .map(|s| s.ipv4.clone())
+        .or_else(|| physical_if.map(|p| p.ipv4.clone()));
 
-    // Priority 1: Explicit proxy_chain or auto mode whenever a local proxy inbound is reachable
-    // (works both with sing-box TUN AND when v2rayN/sing-box runs in System Proxy-only mode)
+    // Priority 1: Explicit proxy_chain or auto mode whenever an active local proxy inbound is reachable
     if proxy_reachable && proxy_url.is_some() && (mode == "proxy_chain" || mode == "auto") {
         if let Some(url) = proxy_url {
             return ResolvedNextHop {
@@ -455,43 +445,52 @@ fn resolve_direct_next_hop(
                 target: url.to_string(),
                 interface_name: Some("Loopback".to_string()),
                 if_index: real_if,
+                source_ipv4: real_src_ip.clone(),
                 fallback_if_index: real_if,
-                reason: "通过 127.0.0.1 回环链入本地 proxy/mixed 入站（自动兼容 System Proxy 模式与 sing-box TUN），彻底规避 L3 TUN 回环与 OAuth 直连超时".to_string(),
+                fallback_source_ipv4: real_src_ip,
+                reason: "通过 127.0.0.1 回环链入本地 proxy/mixed 入站（自动兼容 System Proxy 模式与上游 VPN TUN），彻底规避 L3 TUN 回环".to_string(),
             };
         }
     }
 
-    // Priority 2: Bind directly to sing-box TUN interface index (IP_UNICAST_IF)
+    // Priority 2: Bind directly to any active OS upstream VPN / TUN interface (vendor-agnostic)
     if (mode == "interface_bind" || mode == "auto" || (mode == "proxy_chain" && !proxy_reachable))
-        && sing_box_if.is_some()
+        && upstream_tun_if.is_some()
     {
-        let sb = sing_box_if.unwrap();
+        let ut = upstream_tun_if.unwrap();
         return ResolvedNextHop {
-            kind: "sing_box_tun".to_string(),
-            target: format!("{} (if_index={}, ip={})", sb.name, sb.if_index, sb.ipv4),
-            interface_name: Some(sb.name.clone()),
-            if_index: Some(sb.if_index),
-            fallback_if_index: Some(sb.if_index),
+            kind: "upstream_tun".to_string(),
+            target: format!("{} (if_index={}, ip={})", ut.name, ut.if_index, ut.ipv4),
+            interface_name: Some(ut.name.clone()),
+            if_index: Some(ut.if_index),
+            source_ipv4: Some(ut.ipv4.clone()),
+            fallback_if_index: Some(ut.if_index),
+            fallback_source_ipv4: Some(ut.ipv4.clone()),
             reason: if !proxy_reachable && proxy_url.is_some() {
                 format!(
-                    "本地代理入口未监听，自动切换为 IP_UNICAST_IF 直接绑定下一层 {} (if_index={}) 转发",
-                    sb.name, sb.if_index
+                    "未检测到可用本地 HTTP/SOCKS 代理入口，自动绑定源 IP {} + IP_UNICAST_IF 到下一层默认 VPN TUN {} (if_index={}) 转发",
+                    ut.ipv4, ut.name, ut.if_index
                 )
             } else {
-                "通过 IP_UNICAST_IF 直接绑定下一层 sing-box TUN 网卡转发，跳过 llm-gw-tun 避免回环".to_string()
+                format!(
+                    "通过源 IP {} + IP_UNICAST_IF 直接绑定下一层 VPN TUN {} 转发（不修改上游网卡配置）",
+                    ut.ipv4, ut.name
+                )
             },
         };
     }
 
-    // Priority 3: Physical NIC
+    // Priority 3: Physical NIC (works cleanly with zero VPN TUN adapters present)
     if let Some(phys) = physical_if {
         return ResolvedNextHop {
             kind: "physical_nic".to_string(),
             target: format!("{} (if_index={}, ip={})", phys.name, phys.if_index, phys.ipv4),
             interface_name: Some(phys.name.clone()),
             if_index: Some(phys.if_index),
+            source_ipv4: Some(phys.ipv4.clone()),
             fallback_if_index: Some(phys.if_index),
-            reason: "直接绑定物理网卡 (IP_UNICAST_IF) 转发，不经过 LLM 网关".to_string(),
+            fallback_source_ipv4: Some(phys.ipv4.clone()),
+            reason: "直接绑定物理网卡源 IP 与 IP_UNICAST_IF 转发，不依赖任何上游 TUN 虚拟网卡".to_string(),
         };
     }
 
@@ -500,7 +499,9 @@ fn resolve_direct_next_hop(
         target: "default-os-gateway".to_string(),
         interface_name: None,
         if_index: None,
+        source_ipv4: None,
         fallback_if_index: None,
+        fallback_source_ipv4: None,
         reason: "默认物理出口".to_string(),
     }
 }

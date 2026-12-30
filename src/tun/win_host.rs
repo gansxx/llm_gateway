@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +12,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::error::GatewayError;
-use crate::routing::pattern_matches;
 use crate::tun::singbox::{InterfaceKind, NetworkInterfaceInfo, TunRoutePlan, VirtualRouteEntry};
 
 /// Create a `std::process::Command` detached from the parent console's Ctrl+C signal group
@@ -316,8 +316,8 @@ fn query_process_image_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Probe whether a configured local proxy URL (e.g. `http://127.0.0.1:7890`) is actually listening.
-/// Used once at System TUN startup so unreachable ports do not stall every connection.
+/// Probe whether a configured local proxy URL (e.g. `http://127.0.0.1:10808` or `socks5://127.0.0.1:10808`)
+/// is actually listening and responds like a real proxy (not e.g. a Clash REST API port).
 pub fn probe_proxy_reachable(proxy_url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(proxy_url.trim()) else {
         return false;
@@ -325,18 +325,46 @@ pub fn probe_proxy_reachable(proxy_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let default_port = if parsed.scheme().starts_with("socks") {
-        1080
-    } else {
-        7890
-    };
+    let is_socks = parsed.scheme().starts_with("socks");
+    let default_port = if is_socks { 1080 } else { 7890 };
     let port = parsed.port().unwrap_or(default_port);
     let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;
     };
     for addr in addrs {
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-            return true;
+        if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            if is_socks {
+                if stream.write_all(&[0x05, 0x01, 0x00]).is_ok() {
+                    let mut resp = [0u8; 2];
+                    if stream.read_exact(&mut resp).is_ok() && resp[0] == 0x05 && resp[1] == 0x00 {
+                        return true;
+                    }
+                }
+            } else {
+                // Reject Clash/mihomo REST API listeners (`{"hello":"clash"}`) if probed.
+                if stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    .is_ok()
+                {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        let sample = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if sample.contains("\"hello\":\"clash\"")
+                            || sample.contains("\"hello\": \"clash\"")
+                        {
+                            return false;
+                        }
+                        if sample.starts_with("http/") {
+                            return true;
+                        }
+                    } else {
+                        // Proxy closed cleanly or waited on non-CONNECT GET — TCP listener exists
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -436,7 +464,9 @@ pub fn detect_windows_system_proxy() -> Option<String> {
 
 /// Resolve a reachable local upstream proxy URL.
 /// 1. If `configured` is non-empty and reachable, return it directly.
-/// 2. If `allow_auto_discover` is true, check Windows System Proxy and common loopback proxy ports.
+/// 2. If `allow_auto_discover` is true, check Windows System Proxy ONLY when `ProxyEnable=1`.
+///    (When the user explicitly disables System Proxy to run pure TUN mode, we do NOT hijack
+///    unrelated or stale loopback ports.)
 pub fn resolve_reachable_host_proxy(
     configured: Option<&str>,
     allow_auto_discover: bool,
@@ -457,20 +487,6 @@ pub fn resolve_reachable_host_proxy(
         }
     }
 
-    const COMMON_LOOPBACK_PROXIES: &[&str] = &[
-        "http://127.0.0.1:10808",
-        "http://127.0.0.1:10809",
-        "http://127.0.0.1:7890",
-        "http://127.0.0.1:7897",
-        "socks5://127.0.0.1:10808",
-        "socks5://127.0.0.1:2080",
-    ];
-    for candidate in COMMON_LOOPBACK_PROXIES {
-        if probe_proxy_reachable(candidate) {
-            return Some((*candidate).to_string());
-        }
-    }
-
     None
 }
 
@@ -481,17 +497,32 @@ pub async fn connect_anti_loop_tcp(
     bind_if_index: Option<u32>,
     proxy_url: Option<&str>,
 ) -> std::io::Result<TcpStream> {
-    connect_anti_loop_tcp_with_domain(dst_ip, dst_port, None, bind_if_index, proxy_url).await
+    connect_anti_loop_tcp_egress(dst_ip, dst_port, None, bind_if_index, None, proxy_url).await
 }
 
-/// Dial an outbound TCP stream while preventing routing loops.
-/// When dialing through an HTTP `CONNECT` or SOCKS5 proxy, prefers the extracted TLS SNI / HTTP
-/// `domain` over the raw `dst_ip` so ISP DNS-poisoned IPs never break OAuth / upstream handshakes.
+/// Dial an outbound TCP stream while preventing routing loops (domain/SNI aware variant).
 pub async fn connect_anti_loop_tcp_with_domain(
     dst_ip: Ipv4Addr,
     dst_port: u16,
     domain: Option<&str>,
     bind_if_index: Option<u32>,
+    proxy_url: Option<&str>,
+) -> std::io::Result<TcpStream> {
+    connect_anti_loop_tcp_egress(dst_ip, dst_port, domain, bind_if_index, None, proxy_url).await
+}
+
+/// Dial an outbound TCP stream while preventing routing loops.
+/// - When dialing through an HTTP `CONNECT` or SOCKS5 proxy, prefers the extracted TLS SNI / HTTP
+///   `domain` over the raw `dst_ip` so ISP DNS-poisoned IPs never break OAuth / upstream handshakes.
+/// - When dialing directly via an interface (`upstream_tun` or `physical_nic`), binds the socket
+///   to `bind_source_ip:0` (Windows Strong Host Send) AND `IP_UNICAST_IF = bind_if_index` so packets
+///   can NEVER loop back into `llm-gw-tun` without modifying any foreign adapter's `Forwarding` or metrics!
+pub async fn connect_anti_loop_tcp_egress(
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    domain: Option<&str>,
+    bind_if_index: Option<u32>,
+    bind_source_ip: Option<Ipv4Addr>,
     proxy_url: Option<&str>,
 ) -> std::io::Result<TcpStream> {
     // Never bind public traffic to Loopback interface index 1 (causes WSAENETUNREACH / 10051)
@@ -559,18 +590,45 @@ pub async fn connect_anti_loop_tcp_with_domain(
         }
     }
 
-    // Strategy 2: Async TcpSocket bound to specific interface index via IP_UNICAST_IF (Windows)
+    // Strategy 2: Async TcpSocket bound to egress source IP + interface index via IP_UNICAST_IF (Windows)
     let dst = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
+    let safe_src_ip = bind_source_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+
     #[cfg(windows)]
-    if let Some(if_idx) = safe_if_index {
+    if safe_if_index.is_some() || safe_src_ip.is_some() {
         let sock = TcpSocket::new_v4()?;
-        set_socket_unicast_if(&sock, if_idx)?;
+        if let Some(src_ip) = safe_src_ip {
+            if let Err(e) = sock.bind(SocketAddr::V4(SocketAddrV4::new(src_ip, 0))) {
+                tracing::debug!(
+                    "Could not bind outbound TCP socket to source IP {src_ip}: {e}; continuing with IP_UNICAST_IF only"
+                );
+            }
+        }
+        if let Some(if_idx) = safe_if_index {
+            set_socket_unicast_if(&sock, if_idx)?;
+        }
         return tokio::time::timeout(Duration::from_secs(10), sock.connect(dst))
             .await
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("Timed out connecting to {dst} via if_index={if_idx}"),
+                    format!(
+                        "Timed out connecting to {dst} via if_index={safe_if_index:?} src_ip={safe_src_ip:?}"
+                    ),
+                )
+            })?;
+    }
+
+    #[cfg(not(windows))]
+    if let Some(src_ip) = safe_src_ip {
+        let sock = TcpSocket::new_v4()?;
+        let _ = sock.bind(SocketAddr::V4(SocketAddrV4::new(src_ip, 0)));
+        return tokio::time::timeout(Duration::from_secs(10), sock.connect(dst))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Timed out connecting to {dst} via src_ip={src_ip}"),
                 )
             })?;
     }
@@ -641,7 +699,21 @@ async fn socks5_connect_target(
 
 /// Bind an ephemeral UDP socket pinned via `IP_UNICAST_IF` (never Loopback 1) for DNS/UDP relay.
 pub fn bind_anti_loop_udp(bind_if_index: Option<u32>) -> std::io::Result<UdpSocket> {
-    let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    bind_anti_loop_udp_egress(bind_if_index, None)
+}
+
+/// Bind an ephemeral UDP socket pinned to `bind_source_ip:0` + `IP_UNICAST_IF` (Strong Host Send)
+/// so DNS/UDP replies never loop back through `llm-gw-tun`.
+pub fn bind_anti_loop_udp_egress(
+    bind_if_index: Option<u32>,
+    bind_source_ip: Option<Ipv4Addr>,
+) -> std::io::Result<UdpSocket> {
+    let safe_src = bind_source_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+    let std_sock = match safe_src {
+        Some(ip) => std::net::UdpSocket::bind(SocketAddrV4::new(ip, 0))
+            .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?,
+        None => std::net::UdpSocket::bind("0.0.0.0:0")?,
+    };
     let safe_if = bind_if_index.filter(|&idx| idx > 1);
     #[cfg(windows)]
     if let Some(if_idx) = safe_if {
@@ -677,15 +749,29 @@ fn set_socket_unicast_if<S: std::os::windows::io::AsRawSocket>(
     Ok(())
 }
 
-/// Strictly read-only discovery of real Windows host IPv4 network interfaces & default routes.
-/// Used ONLY when activating `mode == "system"` so `IP_UNICAST_IF` binds to real host `if_index`
-/// values (Connected physical NIC and/or live `singbox_tun`) instead of disconnected or virtual NICs!
+/// Strictly read-only, vendor-agnostic discovery of real Windows host IPv4 network interfaces &
+/// default/split routes. Does NOT rely on any vendor adapter name (e.g. `sing-tun`).
+/// Classifies:
+/// - `127.*` / loopback -> `InterfaceKind::Loopback`
+/// - Connected physical Ethernet / Wi-Fi NICs (no virtual/VPN description) -> `InterfaceKind::PhysicalNic`
+/// - Any other Connected interface that owns a default or `/1` route (`0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`)
+///   -> `InterfaceKind::UpstreamTun`
 #[cfg(windows)]
 pub fn discover_windows_host_interfaces(
-    sing_box_patterns: &[String],
+    _legacy_sing_box_patterns: &[String],
     llm_tun_name: &str,
 ) -> Vec<NetworkInterfaceInfo> {
     let ps_cmd = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$adapters = @{}
+Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object {
+    $adapters[[int]$_.ifIndex] = @{
+        desc = [string]$_.InterfaceDescription
+        virtual = [bool]$_.Virtual
+        media = [string]$_.NdisPhysicalMedium
+        if_type = [int]$_.InterfaceType
+    }
+}
 $addrs = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' }
 $ifaces = Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue
 $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','127.0.0.0/8') }
@@ -696,12 +782,16 @@ $out = foreach ($a in $addrs) {
     $rtList = @($routes | Where-Object { $_.ifIndex -eq $a.InterfaceIndex } | ForEach-Object {
         @{ destination_cidr = $_.DestinationPrefix; gateway = $_.NextHop; metric = ($ifMetric + [int]$_.RouteMetric) }
     })
+    $meta = $adapters[[int]$a.InterfaceIndex]
     [PSCustomObject]@{
         name = $a.InterfaceAlias
         if_index = [int]$a.InterfaceIndex
         ipv4 = $a.IPAddress
         prefix_len = [int]$a.PrefixLength
         metric = $ifMetric
+        desc = if ($meta) { $meta.desc } else { "" }
+        is_virtual = if ($meta) { $meta.virtual } else { $false }
+        if_type = if ($meta) { $meta.if_type } else { 0 }
         routes = $rtList
     }
 }
@@ -731,15 +821,20 @@ $out | ConvertTo-Json -Depth 4 -Compress
         _ => return Vec::new(),
     };
 
-    let virtual_skip_prefixes = [
+    let virtual_skip_hints = [
         "vethernet",
         "hyper-v",
         "wsl",
-        "tailscale",
-        "zerotier",
-        "wireguard",
         "vmware",
         "virtualbox",
+        "host-only",
+        "tailscale",
+        "zerotier",
+        "wintun",
+        "wireguard",
+        "tap-windows",
+        "openvpn",
+        "bluetooth",
     ];
 
     let mut result = Vec::new();
@@ -752,18 +847,10 @@ $out | ConvertTo-Json -Depth 4 -Compress
         let ipv4 = item["ipv4"].as_str().unwrap_or("0.0.0.0").to_string();
         let prefix_len = item["prefix_len"].as_u64().unwrap_or(24) as u8;
         let metric = item["metric"].as_u64().unwrap_or(10) as u32;
+        let desc = item["desc"].as_str().unwrap_or("").to_ascii_lowercase();
+        let is_virtual = item["is_virtual"].as_bool().unwrap_or(false);
+        let if_type = item["if_type"].as_u64().unwrap_or(0);
         let name_lc = name.to_ascii_lowercase();
-
-        let kind = if ipv4.starts_with("127.") || name_lc.contains("loopback") {
-            InterfaceKind::Loopback
-        } else if sing_box_patterns.iter().any(|p| pattern_matches(p, &name)) {
-            InterfaceKind::SingBoxTun
-        } else if virtual_skip_prefixes.iter().any(|p| name_lc.contains(p)) {
-            // Skip unrelated virtual/VPN adapters so they are never mistaken for PhysicalNic
-            continue;
-        } else {
-            InterfaceKind::PhysicalNic
-        };
 
         let mut routes = Vec::new();
         if let Some(rt_arr) = item["routes"].as_array() {
@@ -784,6 +871,28 @@ $out | ConvertTo-Json -Depth 4 -Compress
             }
         }
 
+        let has_default_or_half = routes
+            .iter()
+            .any(|r| matches!(r.destination_cidr.as_str(), "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1"));
+        let has_virtual_hint = virtual_skip_hints
+            .iter()
+            .any(|p| name_lc.contains(p) || desc.contains(p));
+        let is_physical_hw = matches!(if_type, 6 | 71) && !is_virtual && !has_virtual_hint;
+
+        let kind = if ipv4.starts_with("127.") || name_lc.contains("loopback") {
+            InterfaceKind::Loopback
+        } else if has_default_or_half && (is_virtual || has_virtual_hint || !is_physical_hw) {
+            // Any non-physical connected adapter carrying 0.0.0.0/0 or /1 routes is an upstream VPN/TUN
+            // regardless of vendor or interface name!
+            InterfaceKind::UpstreamTun
+        } else if is_physical_hw || (has_default_or_half && !has_virtual_hint) {
+            InterfaceKind::PhysicalNic
+        } else {
+            // Skip unrelated virtual/host-only/overlay adapters without default internet routes
+            // (WSL, Hyper-V Default Switch, VirtualBox Host-Only, Tailscale /32, etc.)
+            continue;
+        };
+
         result.push(NetworkInterfaceInfo {
             name,
             if_index,
@@ -800,23 +909,33 @@ $out | ConvertTo-Json -Depth 4 -Compress
 
 #[cfg(not(windows))]
 pub fn discover_windows_host_interfaces(
-    _sing_box_patterns: &[String],
+    _legacy_sing_box_patterns: &[String],
     _llm_tun_name: &str,
 ) -> Vec<NetworkInterfaceInfo> {
     Vec::new()
 }
 
-/// Crash-safe rollback journal persisted before mutating host TUN routes or `singbox_tun` state.
-/// Ensures that even if a previous run died or was poisoned by an older binary, the next startup
-/// or manual rollback can recover the true pre-gateway `Forwarding` and `RouteMetric` values.
+/// Crash-safe rollback journal persisted before mutating `llm-gw-tun` routes.
+/// Never records or modifies `RouteMetric` on foreign adapters; `temporarily_disabled_forwarding_if_index`
+/// is set ONLY when a generic `UpstreamTun` interface natively had `Forwarding=Enabled` and needed
+/// in-process ActiveStore scoping so Windows Strong Host Send avoids looping back into `/2` routes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TunRollbackJournal {
     pub interface_name: String,
+    #[serde(default)]
+    pub llm_if_index: Option<u32>,
     pub installed_routes: Vec<(String, String)>,
+    #[serde(default)]
+    pub temporarily_disabled_forwarding_if_index: Option<u32>,
+    #[serde(default)]
     pub sing_box_if_index: Option<u32>,
+    #[serde(default)]
     pub sing_box_interface_name: Option<String>,
+    #[serde(default)]
     pub sing_box_gateway: Option<String>,
+    #[serde(default)]
     pub original_singbox_forwarding_enabled: Option<bool>,
+    #[serde(default)]
     pub original_singbox_route_metric: Option<u32>,
     pub applied_at: String,
 }
@@ -945,25 +1064,25 @@ pub fn parse_netsh_route_gateway(output: &str, if_index: u32, prefix: &str) -> O
     None
 }
 
-/// RAII Guard that installs Windows IPv4 address, metric, and priority routes on `llm-gw-tun`
-/// and ALWAYS rolls them back on `rollback()` or `Drop` so host networking and `singbox_tun`
-/// are never left broken.
+/// RAII Guard that installs Windows IPv4 address, metric, and `/2` priority routes on `llm-gw-tun`.
+/// Never modifies any foreign adapter's `RouteMetric` or `PersistentStore`, and never injects `0.0.0.0/0`.
+/// When a generic `UpstreamTun` interface natively has IPv4 `Forwarding=Enabled`, temporarily scopes
+/// it to `false` in `ActiveStore` via in-process Win32 `SetIpInterfaceEntry` (< 0.2 ms) so Windows
+/// Strong Host Send keeps `IP_UNICAST_IF` out of `llm-gw-tun`'s `/2` routes, and restores it in < 0.2 ms
+/// on `rollback()` / `Drop` BEFORE exiting.
 pub struct HostRouteGuard {
     interface_name: String,
+    llm_if_index: Option<u32>,
     installed_routes: Vec<(String, String)>,
-    /// Optional `(sing_box_if_index, original_route_metric)` temporarily raised for equal-prefix `0.0.0.0/0` stacking.
-    elevated_singbox_route: Option<(u32, u32)>,
-    sing_box_gateway: Option<String>,
-    /// Optional `sing_box_if_index` whose IPv4 `Forwarding` was temporarily disabled so `IP_UNICAST_IF` does not loop back into `llm-gw-tun`.
-    disabled_singbox_forwarding: Option<u32>,
+    disabled_upstream_forwarding_if: Option<u32>,
     journal_path: PathBuf,
     llm_routes_rolled_back: bool,
     rolled_back: bool,
 }
 
 impl HostRouteGuard {
-    /// Apply IPv4 address, MTU/metric, and priority routes for the real host Wintun adapter.
-    /// Automatically rolls back any partially applied routes if an error occurs.
+    /// Apply IPv4 address, MTU/metric, Strong Host isolation, and priority routes for `llm-gw-tun`.
+    /// Never modifies any foreign adapter's `RouteMetric` or `PersistentStore`. Automatically rolls back on error.
     pub fn apply(
         interface_name: &str,
         tun_ipv4: &str,
@@ -973,9 +1092,18 @@ impl HostRouteGuard {
         plan: &TunRoutePlan,
     ) -> Result<Self, GatewayError> {
         let mask = prefix_len_to_netmask(prefix_len);
+        let journal_path = default_rollback_journal_path();
 
-        // 1. Configure metric, disable IPv4 DAD (`dadtransmits=0`) and set MTU BEFORE assigning IP
-        //    so Windows immediately marks the static TUN IPv4 `Preferred` instead of `Tentative`.
+        // 0. If a leftover journal exists from a crashed or legacy run, clean up stale llm-gw-tun routes
+        //    (and restore any recorded ActiveStore Forwarding or legacy override ONCE).
+        if let Some(prev) = load_rollback_journal(&journal_path) {
+            cleanup_stale_journal_once(&prev);
+            remove_rollback_journal(&journal_path);
+        }
+
+        // 1. Configure metric, disable IPv4 DAD (`dadtransmits=0`), enable Strong Host isolation
+        //    (`weakhostsend=disabled`, `weakhostreceive=disabled`, `forwarding=disabled`), and set MTU
+        //    ONLY on `llm-gw-tun` (`store=active` so reboots are always clean).
         run_netsh(&[
             "interface",
             "ipv4",
@@ -984,8 +1112,23 @@ impl HostRouteGuard {
             interface_name,
             &format!("metric={metric}"),
             "dadtransmits=0",
+            "forwarding=disabled",
+            "weakhostsend=disabled",
+            "weakhostreceive=disabled",
             "store=active",
-        ])?;
+        ])
+        .or_else(|_| {
+            run_netsh(&[
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                interface_name,
+                &format!("metric={metric}"),
+                "dadtransmits=0",
+                "store=active",
+            ])
+        })?;
         let _ = run_netsh(&[
             "interface",
             "ipv4",
@@ -1009,106 +1152,66 @@ impl HostRouteGuard {
             "store=active",
         ])?;
 
-        let journal_path = default_rollback_journal_path();
-        let prev_journal = load_rollback_journal(&journal_path);
+        let llm_if_index = lookup_if_index_by_ipv4(tun_ipv4);
 
         let mut guard = Self {
             interface_name: interface_name.to_string(),
+            llm_if_index,
             installed_routes: Vec::new(),
-            elevated_singbox_route: None,
-            sing_box_gateway: None,
-            disabled_singbox_forwarding: None,
+            disabled_upstream_forwarding_if: None,
             journal_path: journal_path.clone(),
             llm_routes_rolled_back: false,
             rolled_back: false,
         };
 
-        // 3. When using equal-prefix 0.0.0.0/0 stacking with singbox_tun:
-        //    - Reconcile the TRUE pre-gateway Forwarding/RouteMetric using live state + any prior journal
-        //      so a previously interrupted Ctrl+C never traps singbox_tun in a poisoned state.
-        //    - Apply temporary overrides ONLY to `store=active` (never poisoning PersistentStore!).
-        let uses_default_zero = plan
-            .installed_routes
-            .iter()
-            .any(|r| r.destination_cidr == "0.0.0.0/0");
-        let mut orig_sb_fwd_for_journal: Option<bool> = None;
-        let mut orig_sb_metric_for_journal: Option<u32> = None;
-
-        if let Some(sb_idx) = plan.sing_box_if_index {
-            let live_fwd = query_interface_forwarding_enabled(sb_idx);
-            let live_metric = query_route_metric(sb_idx, "0.0.0.0/0");
-            let sb_gw = query_route_gateway(sb_idx, "0.0.0.0/0")
-                .or_else(|| prev_journal.as_ref().and_then(|j| j.sing_box_gateway.clone()));
-            guard.sing_box_gateway = sb_gw;
-
-            let (orig_forwarding, orig_metric) = reconcile_original_singbox_state(
-                live_fwd,
-                live_metric,
-                prev_journal.as_ref(),
-                sb_idx,
-                plan.sing_box_interface.as_deref(),
-            );
-            orig_sb_fwd_for_journal = Some(orig_forwarding);
-            orig_sb_metric_for_journal = Some(orig_metric);
-
-            if orig_forwarding {
-                guard.disabled_singbox_forwarding = Some(sb_idx);
-                if live_fwd {
-                    if let Err(e) = set_interface_forwarding(sb_idx, false) {
-                        tracing::warn!(
-                            "Failed to temporarily disable IPv4 Forwarding on singbox_tun (ifIndex={sb_idx}): {e}"
-                        );
-                    } else {
-                        tracing::info!(
-                            "Temporarily disabled IPv4 Forwarding (ActiveStore) on singbox_tun (ifIndex={sb_idx}) to prevent IP_UNICAST_IF loop"
-                        );
-                    }
-                } else {
-                    tracing::warn!(
-                        "Detected singbox_tun (ifIndex={sb_idx}) already had Forwarding=Disabled (likely from an interrupted prior run); armed rollback to restore Enabled on exit"
-                    );
-                }
-            }
-            if uses_default_zero {
-                guard.elevated_singbox_route = Some((sb_idx, orig_metric));
-                if let Err(e) =
-                    set_net_route_metric(sb_idx, "0.0.0.0/0", guard.sing_box_gateway.as_deref(), 10)
-                {
-                    tracing::warn!(
-                        "Failed to raise singbox_tun (ifIndex={sb_idx}) 0.0.0.0/0 RouteMetric -> 10: {e}"
-                    );
-                } else {
-                    tracing::info!(
-                        "Temporarily raised singbox_tun (ifIndex={sb_idx}) 0.0.0.0/0 RouteMetric {orig_metric} -> 10 (ActiveStore) for equal-prefix coexistence"
-                    );
+        // 3. Vendor-agnostic ActiveStore Forwarding scoping: ONLY when next-hop is a generic
+        //    `upstream_tun` interface AND Win32 reports it natively has `ForwardingEnabled == true`.
+        let mut temp_disabled_if: Option<u32> = None;
+        if plan.next_hop_for_direct.kind == "upstream_tun" {
+            if let Some(up_idx) = plan.next_hop_for_direct.if_index {
+                if get_ipv4_interface_forwarding_win32(up_idx) == Some(true) {
+                    temp_disabled_if = Some(up_idx);
                 }
             }
         }
 
-        // Persist journal BEFORE installing llm-gw-tun routes so crash recovery always has originals
+        // Persist journal BEFORE changing ForwardingEnabled or installing routes
         let mut journal = TunRollbackJournal {
             interface_name: interface_name.to_string(),
+            llm_if_index,
             installed_routes: Vec::new(),
-            sing_box_if_index: plan.sing_box_if_index,
-            sing_box_interface_name: plan.sing_box_interface.clone(),
-            sing_box_gateway: guard.sing_box_gateway.clone(),
-            original_singbox_forwarding_enabled: orig_sb_fwd_for_journal,
-            original_singbox_route_metric: orig_sb_metric_for_journal,
+            temporarily_disabled_forwarding_if_index: temp_disabled_if,
+            sing_box_if_index: None,
+            sing_box_interface_name: None,
+            sing_box_gateway: None,
+            original_singbox_forwarding_enabled: None,
+            original_singbox_route_metric: None,
             applied_at: Utc::now().to_rfc3339(),
         };
         if let Err(e) = save_rollback_journal(&journal_path, &journal) {
             tracing::warn!("Could not persist TUN rollback journal: {e}");
         }
 
-        // 4. Install priority routes
+        if let Some(up_idx) = temp_disabled_if {
+            match set_ipv4_interface_forwarding_win32(up_idx, false) {
+                Ok(()) => {
+                    guard.disabled_upstream_forwarding_if = Some(up_idx);
+                    tracing::info!(
+                        "Temporarily scoped IPv4 Forwarding=Disabled (Win32 ActiveStore) on upstream TUN ifIndex={up_idx} so /2 routes do not loop; will restore in <1ms on exit"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to scope IPv4 Forwarding=Disabled on upstream TUN ifIndex={up_idx}: {e}"
+                    );
+                    journal.temporarily_disabled_forwarding_if_index = None;
+                    let _ = save_rollback_journal(&journal_path, &journal);
+                }
+            }
+        }
+
+        // 4. Install ONLY llm-gw-tun priority routes (by default /2 split routes with store=active)
         for route in &plan.installed_routes {
-            let route_metric = if route.destination_cidr == "0.0.0.0/0"
-                && guard.elevated_singbox_route.is_some()
-            {
-                0
-            } else {
-                route.metric
-            };
             if let Err(e) = run_netsh(&[
                 "interface",
                 "ipv4",
@@ -1117,7 +1220,7 @@ impl HostRouteGuard {
                 &route.destination_cidr,
                 interface_name,
                 &route.gateway,
-                &format!("metric={route_metric}"),
+                &format!("metric={}", route.metric),
                 "store=active",
             ]) {
                 guard.rollback();
@@ -1133,32 +1236,47 @@ impl HostRouteGuard {
         let _ = save_rollback_journal(&journal_path, &journal);
 
         tracing::info!(
-            "HostRouteGuard applied {} routes on '{}' ({}/{}, metric={})",
+            "HostRouteGuard applied {} routes on '{}' (ifIndex={:?}, {}/{}, metric={}, scoped_upstream_fwd={:?})",
             guard.installed_routes.len(),
             interface_name,
+            llm_if_index,
             tun_ipv4,
             prefix_len,
-            metric
+            metric,
+            guard.disabled_upstream_forwarding_if
         );
         Ok(guard)
     }
 
-    /// Remove all routes installed on `llm-gw-tun`. Should be called BEFORE destroying the Wintun
-    /// adapter so Windows resolves the interface alias reliably.
+    /// Remove all routes installed on `llm-gw-tun`. Uses in-process Win32 `DeleteIpForwardEntry`
+    /// (< 1 ms, zero child processes, locale-independent) first, then detached `netsh` verification.
     pub fn rollback_llm_routes(&mut self) {
         if self.llm_routes_rolled_back {
             return;
         }
         self.llm_routes_rolled_back = true;
-        for (cidr, gw) in self.installed_routes.drain(..) {
+
+        let routes: Vec<(String, String)> = self.installed_routes.drain(..).collect();
+
+        #[cfg(windows)]
+        let deleted_win32 = delete_routes_win32_in_process(self.llm_if_index, &routes);
+        #[cfg(not(windows))]
+        let deleted_win32 = 0usize;
+
+        let mut remaining_needed = false;
+        for (cidr, gw) in &routes {
+            if deleted_win32 >= routes.len() && self.llm_if_index.is_some() {
+                continue;
+            }
+            remaining_needed = true;
             let ok_gw = run_netsh(&[
                 "interface",
                 "ipv4",
                 "delete",
                 "route",
-                &cidr,
+                cidr,
                 &self.interface_name,
-                &gw,
+                gw,
                 "store=active",
             ])
             .is_ok();
@@ -1168,30 +1286,26 @@ impl HostRouteGuard {
                     "ipv4",
                     "delete",
                     "route",
-                    &cidr,
+                    cidr,
                     &self.interface_name,
                     "store=active",
                 ])
                 .is_ok();
-            let ok_any = ok_no_gw
-                || run_netsh(&[
-                    "interface",
-                    "ipv4",
-                    "delete",
-                    "route",
-                    &cidr,
-                    &self.interface_name,
-                ])
-                .is_ok();
-            if !ok_any {
-                tracing::warn!(
-                    "HostRouteGuard could not delete route {} (gw={}) on '{}'",
+            if !ok_no_gw {
+                tracing::debug!(
+                    "HostRouteGuard netsh cleanup skipped/absent for route {} (gw={}) on '{}'",
                     cidr,
                     gw,
                     self.interface_name
                 );
             }
         }
+
+        tracing::info!(
+            "HostRouteGuard deleted {} routes on '{}' (win32_deleted={deleted_win32}, netsh_fallback={remaining_needed})",
+            routes.len(),
+            self.interface_name
+        );
     }
 
     pub fn rollback(&mut self) {
@@ -1202,59 +1316,37 @@ impl HostRouteGuard {
         self.rollback_llm_routes();
 
         let mut all_ok = true;
-
-        if let Some((sb_idx, orig_metric)) = self.elevated_singbox_route.take() {
-            let gw = self.sing_box_gateway.as_deref();
-            let mut restored = set_net_route_metric(sb_idx, "0.0.0.0/0", gw, orig_metric);
+        if let Some(up_idx) = self.disabled_upstream_forwarding_if.take() {
+            let mut restored = set_ipv4_interface_forwarding_win32(up_idx, true);
             if restored.is_err() {
-                restored = set_net_route_metric(sb_idx, "0.0.0.0/0", None, orig_metric);
+                restored = run_netsh(&[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "interface",
+                    &up_idx.to_string(),
+                    "forwarding=enabled",
+                    "store=active",
+                ]);
             }
             match restored {
                 Ok(()) => {
-                    let verified = query_route_metric(sb_idx, "0.0.0.0/0");
-                    if verified == Some(orig_metric) {
+                    let verified = get_ipv4_interface_forwarding_win32(up_idx);
+                    if verified == Some(true) {
                         tracing::info!(
-                            "HostRouteGuard restored & verified singbox_tun (ifIndex={sb_idx}) 0.0.0.0/0 RouteMetric -> {orig_metric}"
+                            "HostRouteGuard restored & verified upstream TUN ifIndex={up_idx} IPv4 Forwarding -> Enabled (Win32 ActiveStore)"
                         );
                     } else {
                         all_ok = false;
                         tracing::warn!(
-                            "HostRouteGuard set singbox_tun (ifIndex={sb_idx}) RouteMetric -> {orig_metric}, but live query returned {verified:?}"
+                            "HostRouteGuard restored upstream TUN ifIndex={up_idx} Forwarding -> Enabled, but live verify returned {verified:?}"
                         );
                     }
                 }
                 Err(e) => {
                     all_ok = false;
                     tracing::error!(
-                        "HostRouteGuard FAILED to restore singbox_tun (ifIndex={sb_idx}) 0.0.0.0/0 RouteMetric -> {orig_metric}: {e}"
-                    );
-                }
-            }
-        }
-
-        if let Some(sb_idx) = self.disabled_singbox_forwarding.take() {
-            let mut restored = set_interface_forwarding(sb_idx, true);
-            if restored.is_err() {
-                restored = set_interface_forwarding(sb_idx, true);
-            }
-            match restored {
-                Ok(()) => {
-                    let verified = query_interface_forwarding_enabled(sb_idx);
-                    if verified {
-                        tracing::info!(
-                            "HostRouteGuard restored & verified singbox_tun (ifIndex={sb_idx}) IPv4 Forwarding -> Enabled"
-                        );
-                    } else {
-                        all_ok = false;
-                        tracing::warn!(
-                            "HostRouteGuard set singbox_tun (ifIndex={sb_idx}) Forwarding -> Enabled, but live query still reports Disabled"
-                        );
-                    }
-                }
-                Err(e) => {
-                    all_ok = false;
-                    tracing::error!(
-                        "HostRouteGuard FAILED to restore singbox_tun (ifIndex={sb_idx}) IPv4 Forwarding -> Enabled: {e}"
+                        "HostRouteGuard FAILED to restore upstream TUN ifIndex={up_idx} Forwarding -> Enabled: {e}"
                     );
                 }
             }
@@ -1263,7 +1355,7 @@ impl HostRouteGuard {
         if all_ok {
             remove_rollback_journal(&self.journal_path);
             tracing::info!(
-                "HostRouteGuard rolled back all active routes and restored VPN TUN state for '{}'",
+                "HostRouteGuard rolled back all active routes on '{}' cleanly",
                 self.interface_name
             );
         } else {
@@ -1275,189 +1367,253 @@ impl HostRouteGuard {
     }
 }
 
-fn query_interface_forwarding_enabled(if_index: u32) -> bool {
-    // Fast path: detached netsh (~20ms)
-    if let Ok(out) = new_detached_command("netsh")
-        .args(["interface", "ipv4", "show", "interface", &if_index.to_string()])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(enabled) = parse_netsh_forwarding_enabled(&text) {
-                return enabled;
-            }
-        }
-    }
-
-    // Fallback: detached PowerShell querying ActiveStore explicitly
-    let cmd = format!(
-        "(Get-NetIPInterface -InterfaceIndex {if_index} -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding"
-    );
-    let Ok(out) = new_detached_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-        .output()
-    else {
-        return false;
+/// Read IPv4 `ForwardingEnabled` directly via Win32 `GetIpInterfaceEntry` (< 0.2 ms, ActiveStore only).
+#[cfg(windows)]
+pub fn get_ipv4_interface_forwarding_win32(if_index: u32) -> Option<bool> {
+    use std::mem::zeroed;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
-    if !out.status.success() {
-        return false;
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = if_index;
+        if GetIpInterfaceEntry(&mut row) != 0 {
+            return None;
+        }
+        Some(row.ForwardingEnabled != 0)
     }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .eq_ignore_ascii_case("Enabled")
 }
 
-fn set_interface_forwarding(if_index: u32, enabled: bool) -> Result<(), GatewayError> {
-    let netsh_state = if enabled { "enabled" } else { "disabled" };
-    let idx_s = if_index.to_string();
+#[cfg(not(windows))]
+pub fn get_ipv4_interface_forwarding_win32(_if_index: u32) -> Option<bool> {
+    None
+}
 
-    // Primary fast path: `netsh ... store=active` (never poisons PersistentStore)
-    let active_res = run_netsh(&[
-        "interface",
-        "ipv4",
-        "set",
-        "interface",
-        &idx_s,
-        &format!("forwarding={netsh_state}"),
-        "store=active",
-    ]);
-
-    let final_res = if active_res.is_ok() {
-        Ok(())
-    } else {
-        // Fallback: detached PowerShell with explicit -PolicyStore ActiveStore
-        let ps_state = if enabled { "Enabled" } else { "Disabled" };
-        let cmd = format!(
-            "Set-NetIPInterface -InterfaceIndex {if_index} -AddressFamily IPv4 -Forwarding {ps_state} -PolicyStore ActiveStore -ErrorAction Stop"
-        );
-        let out = new_detached_command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .output()
-            .map_err(|e| {
-                GatewayError::InternalError(format!("Failed to invoke Set-NetIPInterface: {e}"))
-            })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(GatewayError::InternalError(format!(
-                "Set-NetIPInterface Forwarding={ps_state} (ActiveStore) failed for ifIndex={if_index}: {}",
-                err.trim()
-            )))
-        } else {
-            Ok(())
-        }
+/// Set IPv4 `ForwardingEnabled` directly via Win32 `SetIpInterfaceEntry` (< 0.2 ms, ActiveStore only,
+/// never touches `PersistentStore`, zero child processes, locale-independent).
+#[cfg(windows)]
+pub fn set_ipv4_interface_forwarding_win32(
+    if_index: u32,
+    enabled: bool,
+) -> Result<(), GatewayError> {
+    use std::mem::zeroed;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpInterfaceEntry, InitializeIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    // When restoring Forwarding=Enabled, also best-effort heal PersistentStore so any poisoning
-    // left behind by older llm-gateway versions (which omitted -PolicyStore ActiveStore) is cleaned up.
-    if enabled && final_res.is_ok() {
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = if_index;
+        let err = GetIpInterfaceEntry(&mut row);
+        if err != 0 {
+            return Err(GatewayError::InternalError(format!(
+                "GetIpInterfaceEntry(ifIndex={if_index}) failed with Win32 error {err}"
+            )));
+        }
+        // Per MSDN SetIpInterfaceEntry docs, SitePrefixLength MUST be cleared to 0 for AF_INET.
+        row.SitePrefixLength = 0;
+        row.ForwardingEnabled = if enabled { 1 } else { 0 };
+        let set_err = SetIpInterfaceEntry(&mut row);
+        if set_err != 0 {
+            return Err(GatewayError::InternalError(format!(
+                "SetIpInterfaceEntry(ifIndex={if_index}, ForwardingEnabled={enabled}) failed with Win32 error {set_err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_ipv4_interface_forwarding_win32(
+    _if_index: u32,
+    _enabled: bool,
+) -> Result<(), GatewayError> {
+    Ok(())
+}
+
+/// Clean up stale routes (and optional ActiveStore Forwarding or legacy override from an older binary's journal) ONCE.
+fn cleanup_stale_journal_once(prev: &TunRollbackJournal) {
+    #[cfg(windows)]
+    let _ = delete_routes_win32_in_process(prev.llm_if_index, &prev.installed_routes);
+
+    for (cidr, gw) in &prev.installed_routes {
         let _ = run_netsh(&[
             "interface",
             "ipv4",
-            "set",
+            "delete",
+            "route",
+            cidr,
+            &prev.interface_name,
+            gw,
+            "store=active",
+        ]);
+        let _ = run_netsh(&[
             "interface",
-            &idx_s,
-            "forwarding=enabled",
-            "store=persistent",
+            "ipv4",
+            "delete",
+            "route",
+            cidr,
+            &prev.interface_name,
+            "store=active",
         ]);
     }
 
-    final_res
+    if let Some(up_idx) = prev.temporarily_disabled_forwarding_if_index {
+        let _ = set_ipv4_interface_forwarding_win32(up_idx, true);
+        tracing::info!(
+            "Restored ActiveStore IPv4 Forwarding=Enabled from prior journal for ifIndex={up_idx}"
+        );
+    }
+
+    // Only heal a foreign adapter's RouteMetric if a LEGACY journal explicitly recorded mutating it
+    if let Some(sb_idx) = prev.sing_box_if_index {
+        if prev.original_singbox_route_metric == Some(0) {
+            if let Some(gw) = prev.sing_box_gateway.as_deref() {
+                let _ = run_netsh(&[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "route",
+                    "0.0.0.0/0",
+                    &sb_idx.to_string(),
+                    gw,
+                    "metric=0",
+                    "store=active",
+                ]);
+            }
+        }
+        if prev.original_singbox_forwarding_enabled == Some(true) {
+            let _ = set_ipv4_interface_forwarding_win32(sb_idx, true);
+        }
+        tracing::info!(
+            "Healed legacy rollback journal state for foreign adapter ifIndex={sb_idx}"
+        );
+    }
 }
 
-fn query_route_metric(if_index: u32, prefix: &str) -> Option<u32> {
-    if let Ok(out) = new_detached_command("netsh")
-        .args(["interface", "ipv4", "show", "route"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(m) = parse_netsh_route_metric(&text, if_index, prefix) {
-                return Some(m);
+/// Resolve the Windows IPv4 interface index owning `ipv4_str` via Win32 `GetIpAddrTable`
+/// (in-process, < 1 ms, zero child processes).
+#[cfg(windows)]
+fn lookup_if_index_by_ipv4(ipv4_str: &str) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
+    };
+
+    let target_ip: Ipv4Addr = ipv4_str.parse().ok()?;
+    let target_nbo = u32::from_ne_bytes(target_ip.octets());
+
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 64];
+        size = buf.len() as u32;
+        if GetIpAddrTable(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE, &mut size, 0) != 0 {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = table.table.as_ptr();
+        for i in 0..count {
+            let row: &MIB_IPADDRROW_XP = &*rows_ptr.add(i);
+            if row.dwAddr == target_nbo {
+                return Some(row.dwIndex);
             }
         }
     }
-
-    let cmd = format!(
-        "(Get-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '{prefix}' -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Select-Object -First 1).RouteMetric"
-    );
-    let out = new_detached_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+    None
 }
 
-fn query_route_gateway(if_index: u32, prefix: &str) -> Option<String> {
-    if let Ok(out) = new_detached_command("netsh")
-        .args(["interface", "ipv4", "show", "route"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(gw) = parse_netsh_route_gateway(&text, if_index, prefix) {
-                return Some(gw);
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn lookup_if_index_by_ipv4(_ipv4_str: &str) -> Option<u32> {
+    None
+}
+
+/// Delete installed IPv4 routes directly in-process via Win32 `GetIpForwardTable` +
+/// `DeleteIpForwardEntry`. Completes in < 1 ms with zero child processes and is immune to
+/// Windows UI locale / console code-page issues or `CTRL_CLOSE_EVENT` child termination.
+#[cfg(windows)]
+fn delete_routes_win32_in_process(
+    llm_if_index: Option<u32>,
+    routes: &[(String, String)],
+) -> usize {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        DeleteIpForwardEntry, GetIpForwardTable, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
+    };
+
+    if routes.is_empty() && llm_if_index.is_none() {
+        return 0;
+    }
+
+    let targets: Vec<(u32, u32, Option<u32>)> = routes
+        .iter()
+        .filter_map(|(cidr, gw)| {
+            let (ip_s, plen_s) = cidr.split_once('/')?;
+            let ip: Ipv4Addr = ip_s.parse().ok()?;
+            let plen: u8 = plen_s.parse().ok()?;
+            let mask_u32 = if plen == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - plen.min(32))
+            };
+            let gw_nbo = gw.parse::<Ipv4Addr>().ok().map(|g| u32::from_ne_bytes(g.octets()));
+            Some((
+                u32::from_ne_bytes(ip.octets()),
+                u32::from_ne_bytes(Ipv4Addr::from(mask_u32).octets()),
+                gw_nbo,
+            ))
+        })
+        .collect();
+
+    let mut deleted = 0usize;
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIpForwardTable(std::ptr::null_mut(), &mut size, 0);
+        if size == 0 {
+            return 0;
+        }
+        let mut buf = vec![0u8; size as usize + 256];
+        size = buf.len() as u32;
+        if GetIpForwardTable(buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE, &mut size, 0) != 0 {
+            return 0;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_IPFORWARDTABLE);
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = table.table.as_ptr();
+        let mut to_delete: Vec<MIB_IPFORWARDROW> = Vec::new();
+        for i in 0..count {
+            let row: MIB_IPFORWARDROW = *rows_ptr.add(i);
+            let matches_target = targets.iter().any(|&(dest, mask, gw)| {
+                if row.dwForwardDest != dest || row.dwForwardMask != mask {
+                    return false;
+                }
+                match (llm_if_index, gw) {
+                    (Some(idx), _) if row.dwForwardIfIndex == idx => true,
+                    (None, Some(gw_nbo)) if row.dwForwardNextHop == gw_nbo => true,
+                    _ => false,
+                }
+            });
+            if matches_target {
+                to_delete.push(row);
+            }
+        }
+        for row in to_delete {
+            if DeleteIpForwardEntry(&row) == 0 {
+                deleted += 1;
             }
         }
     }
-
-    let cmd = format!(
-        "(Get-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '{prefix}' -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop"
-    );
-    let out = new_detached_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    text.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string())
-}
-
-fn set_net_route_metric(
-    if_index: u32,
-    prefix: &str,
-    gateway: Option<&str>,
-    metric: u32,
-) -> Result<(), GatewayError> {
-    // Primary fast path: detached `netsh interface ipv4 set route ... store=active`
-    if let Some(gw) = gateway.map(str::trim).filter(|s| !s.is_empty()) {
-        if run_netsh(&[
-            "interface",
-            "ipv4",
-            "set",
-            "route",
-            prefix,
-            &if_index.to_string(),
-            gw,
-            &format!("metric={metric}"),
-            "store=active",
-        ])
-        .is_ok()
-        {
-            return Ok(());
-        }
-    }
-
-    // Fallback: detached PowerShell with explicit -PolicyStore ActiveStore
-    let cmd = format!(
-        "Set-NetRoute -InterfaceIndex {if_index} -DestinationPrefix '{prefix}' -RouteMetric {metric} -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop"
-    );
-    let out = new_detached_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-        .output()
-        .map_err(|e| GatewayError::InternalError(format!("Failed to invoke Set-NetRoute: {e}")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(GatewayError::InternalError(format!(
-            "Set-NetRoute (ActiveStore) failed for ifIndex={if_index}: {}",
-            err.trim()
-        )));
-    }
-    Ok(())
+    deleted
 }
 
 impl Drop for HostRouteGuard {

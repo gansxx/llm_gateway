@@ -33,7 +33,7 @@ use crate::tun::policy::{evaluate_tun_policy, ActiveOutboundTracker, PolicyActio
 use crate::tun::sandbox::{derive_flow_level, TunFlowEvent};
 use crate::tun::singbox::TunRoutePlan;
 use crate::tun::win_host::{
-    bind_anti_loop_udp, connect_anti_loop_tcp_with_domain, is_elevated_admin,
+    bind_anti_loop_udp_egress, connect_anti_loop_tcp_egress, is_elevated_admin,
     resolve_process_by_local_port, HostRouteGuard,
 };
 
@@ -202,6 +202,9 @@ pub type FlowRecorderFn = Arc<dyn Fn(TunFlowEvent, bool) + Send + Sync>;
 /// and rolls back every Windows IPv4 route via `HostRouteGuard`.
 pub struct SystemTunHandle {
     shutdown: Arc<AtomicBool>,
+    pump_task: Option<tokio::task::JoinHandle<()>>,
+    rx_thread: Option<std::thread::JoinHandle<()>>,
+    tx_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     session: Option<Arc<wintun::Session>>,
     #[cfg(windows)]
@@ -211,24 +214,33 @@ pub struct SystemTunHandle {
 
 impl SystemTunHandle {
     pub fn stop(&mut self) {
+        // 1. Signal shutdown and abort async smoltcp loop so all tx_pkt_tx senders drop immediately
         self.shutdown.store(true, Ordering::SeqCst);
-        // 1. Delete llm-gw-tun routes FIRST while the Wintun adapter alias still exists.
-        if let Some(guard) = self.route_guard.as_mut() {
-            guard.rollback_llm_routes();
+        if let Some(task) = self.pump_task.take() {
+            task.abort();
         }
-        // 2. Shut down the Wintun session and destroy the virtual adapter BEFORE restoring
-        //    singbox_tun so traffic never bounces back into a tearing-down llm-gw-tun.
+        // 2. Delete llm-gw-tun routes FIRST (in-process Win32 DeleteIpForwardEntry <1ms + netsh)
+        //    while the Wintun adapter index and alias still exist.
+        if let Some(mut guard) = self.route_guard.take() {
+            guard.rollback();
+        }
+        // 3. Shut down the Wintun session (unblocks wintun-rx receive_blocking())
         #[cfg(windows)]
         if let Some(sess) = self.session.take() {
             let _ = sess.shutdown();
         }
+        // 4. Join BOTH reader and writer OS threads so every Arc<wintun::Session> clone is dropped
+        //    before releasing the adapter (otherwise WintunCloseAdapter never runs!).
+        if let Some(jh) = self.rx_thread.take() {
+            let _ = jh.join();
+        }
+        if let Some(jh) = self.tx_thread.take() {
+            let _ = jh.join();
+        }
+        // 5. Destroy the Wintun adapter completely.
         #[cfg(windows)]
         {
             self._adapter = None;
-        }
-        // 3. Restore singbox_tun RouteMetric & Forwarding (with verification) and clean journal.
-        if let Some(mut guard) = self.route_guard.take() {
-            guard.rollback();
         }
     }
 }
@@ -316,16 +328,16 @@ pub fn start_system_tun(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (rx_pkt_tx, rx_pkt_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (tx_pkt_tx, mut tx_pkt_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (tx_pkt_tx, tx_pkt_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
 
     // Reader OS thread: blocks on Wintun ring buffer and forwards raw IPv4 packets into Tokio
-    {
+    let rx_thread = {
         let sess = Arc::clone(&session);
         let flag = Arc::clone(&shutdown);
         std::thread::Builder::new()
             .name("wintun-rx".to_string())
             .spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
+                while !flag.load(Ordering::Acquire) {
                     match sess.receive_blocking() {
                         Ok(packet) => {
                             let bytes = packet.bytes().to_vec();
@@ -334,7 +346,7 @@ pub fn start_system_tun(
                             }
                         }
                         Err(_) => {
-                            if flag.load(Ordering::Relaxed) {
+                            if flag.load(Ordering::Acquire) {
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(5));
@@ -342,32 +354,36 @@ pub fn start_system_tun(
                     }
                 }
             })
-            .map_err(|e| GatewayError::InternalError(format!("Failed to spawn wintun-rx: {e}")))?;
-    }
+            .map_err(|e| GatewayError::InternalError(format!("Failed to spawn wintun-rx: {e}")))?
+    };
 
-    // Writer OS thread: pulls outbound IPv4 packets from smoltcp and injects them into Wintun
-    {
+    // Writer OS thread: pulls outbound IPv4 packets from smoltcp with bounded timeout so it
+    // ALWAYS exits promptly on shutdown and drops its Arc<wintun::Session> clone.
+    let tx_thread = {
         let sess = Arc::clone(&session);
         let flag = Arc::clone(&shutdown);
         std::thread::Builder::new()
             .name("wintun-tx".to_string())
             .spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
-                    let Some(bytes) = tx_pkt_rx.blocking_recv() else {
-                        break;
-                    };
-                    if let Ok(mut pkt) = sess.allocate_send_packet(bytes.len() as u16) {
-                        pkt.bytes_mut().copy_from_slice(&bytes);
-                        sess.send_packet(pkt);
+                while !flag.load(Ordering::Acquire) {
+                    match tx_pkt_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(bytes) => {
+                            if let Ok(mut pkt) = sess.allocate_send_packet(bytes.len() as u16) {
+                                pkt.bytes_mut().copy_from_slice(&bytes);
+                                sess.send_packet(pkt);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })
-            .map_err(|e| GatewayError::InternalError(format!("Failed to spawn wintun-tx: {e}")))?;
-    }
+            .map_err(|e| GatewayError::InternalError(format!("Failed to spawn wintun-tx: {e}")))?
+    };
 
     // Spawn async smoltcp userspace TCP/IP stack + policy/MITM dispatcher
     let pump_shutdown = Arc::clone(&shutdown);
-    tokio::spawn(async move {
+    let pump_task = tokio::spawn(async move {
         run_smoltcp_tun_loop(
             pump_shutdown,
             rx_pkt_rx,
@@ -388,6 +404,9 @@ pub fn start_system_tun(
 
     Ok(SystemTunHandle {
         shutdown,
+        pump_task: Some(pump_task),
+        rx_thread: Some(rx_thread),
+        tx_thread: Some(tx_thread),
         session: Some(session),
         _adapter: Some(adapter),
         route_guard: Some(route_guard),
@@ -419,12 +438,12 @@ pub fn start_system_tun(
 
 struct ChannelTunDevice {
     rx_queue: VecDeque<Vec<u8>>,
-    tx_sender: mpsc::Sender<Vec<u8>>,
+    tx_sender: std::sync::mpsc::SyncSender<Vec<u8>>,
     mtu: usize,
 }
 
 struct VecRxToken(Vec<u8>);
-struct ChannelTxToken(mpsc::Sender<Vec<u8>>);
+struct ChannelTxToken(std::sync::mpsc::SyncSender<Vec<u8>>);
 
 impl smoltcp::phy::RxToken for VecRxToken {
     fn consume<R, F>(mut self, f: F) -> R
@@ -596,7 +615,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 async fn run_smoltcp_tun_loop(
     shutdown: Arc<AtomicBool>,
     mut rx_pkt_rx: mpsc::Receiver<Vec<u8>>,
-    tx_pkt_tx: mpsc::Sender<Vec<u8>>,
+    tx_pkt_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     cfg: TunConfig,
     plan: TunRoutePlan,
     db: Database,
@@ -725,13 +744,25 @@ async fn run_smoltcp_tun_loop(
                             continue;
                         }
 
-                        // Relay unicast UDP (e.g. DNS UDP/53) via IP_UNICAST_IF to avoid loop
+                        // Relay unicast UDP (e.g. DNS UDP/53) via source-IP + IP_UNICAST_IF to avoid loop
                         let udp_payload = pkt[parsed.payload_offset..].to_vec();
                         if !udp_payload.is_empty() {
-                            let udp_if = if decision.action == PolicyAction::BypassPhysical {
-                                plan.next_hop_for_anti_loop.if_index
+                            let (udp_if, udp_src_ip) = if decision.action == PolicyAction::BypassPhysical {
+                                (
+                                    plan.next_hop_for_anti_loop.if_index,
+                                    plan.next_hop_for_anti_loop
+                                        .source_ipv4
+                                        .as_deref()
+                                        .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                                )
                             } else {
-                                plan.next_hop_for_direct.if_index
+                                (
+                                    plan.next_hop_for_direct.if_index,
+                                    plan.next_hop_for_direct
+                                        .source_ipv4
+                                        .as_deref()
+                                        .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                                )
                             };
                             let tx_back = udp_tx_pkt.clone();
                             tokio::spawn(async move {
@@ -742,6 +773,7 @@ async fn run_smoltcp_tun_loop(
                                     parsed.dst_port,
                                     udp_payload,
                                     udp_if,
+                                    udp_src_ip,
                                     tx_back,
                                 )
                                 .await;
@@ -1075,32 +1107,48 @@ async fn handle_live_tun_tcp(
             record_flow(build_live_event(&flow, &decision, &plan, None, None), false);
         }
         PolicyAction::DirectNextHop | PolicyAction::BypassPhysical => {
-            let (bind_if, proxy_url) = if decision.action == PolicyAction::BypassPhysical {
-                (plan.next_hop_for_anti_loop.if_index, None)
+            let (bind_if, bind_src_ip, proxy_url) = if decision.action == PolicyAction::BypassPhysical {
+                (
+                    plan.next_hop_for_anti_loop.if_index,
+                    plan.next_hop_for_anti_loop
+                        .source_ipv4
+                        .as_deref()
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                    None,
+                )
             } else {
                 let p = if plan.next_hop_for_direct.kind == "proxy_chain" {
                     Some(plan.next_hop_for_direct.target.as_str())
                 } else {
                     None
                 };
-                (plan.next_hop_for_direct.if_index, p)
+                (
+                    plan.next_hop_for_direct.if_index,
+                    plan.next_hop_for_direct
+                        .source_ipv4
+                        .as_deref()
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                    p,
+                )
             };
 
             tracing::debug!(
-                "TUN {:?}: dialing {}:{} (domain={:?}) via bind_if={:?}, proxy={:?}",
+                "TUN {:?}: dialing {}:{} (domain={:?}) via bind_if={:?}, src_ip={:?}, proxy={:?}",
                 decision.action,
                 dst_ip,
                 dst_port,
                 flow.domain,
                 bind_if,
+                bind_src_ip,
                 proxy_url
             );
             let dial_started = Instant::now();
-            match connect_anti_loop_tcp_with_domain(
+            match connect_anti_loop_tcp_egress(
                 dst_ip,
                 dst_port,
                 flow.domain.as_deref(),
                 bind_if,
+                bind_src_ip,
                 proxy_url,
             )
             .await
@@ -1449,7 +1497,7 @@ async fn handle_live_tun_tcp(
     }
 }
 
-/// Relay a single IPv4 UDP packet (such as DNS UDP/53) via an `IP_UNICAST_IF`-bound socket
+/// Relay a single IPv4 UDP packet (such as DNS UDP/53) via a source-IP + `IP_UNICAST_IF`-bound socket
 /// and inject the checksummed reply back into Wintun so host name resolution keeps working.
 async fn relay_udp_packet(
     src_ip: Ipv4Addr,
@@ -1458,18 +1506,28 @@ async fn relay_udp_packet(
     dst_port: u16,
     payload: Vec<u8>,
     bind_if_index: Option<u32>,
-    tx_back: mpsc::Sender<Vec<u8>>,
+    bind_source_ip: Option<Ipv4Addr>,
+    tx_back: std::sync::mpsc::SyncSender<Vec<u8>>,
 ) {
-    let sock = match bind_anti_loop_udp(bind_if_index) {
+    // Refuse to relay unbound UDP to avoid infinite self-loop back into llm-gw-tun (WSAENOBUFS 10055).
+    if bind_if_index.is_none() && bind_source_ip.is_none() {
+        tracing::debug!("UDP relay skipped for {dst_ip}:{dst_port}: no egress interface/source IP");
+        return;
+    }
+    let sock = match bind_anti_loop_udp_egress(bind_if_index, bind_source_ip) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("UDP relay bind failed (if_index={bind_if_index:?}): {e}");
+            tracing::warn!(
+                "UDP relay bind failed (if_index={bind_if_index:?}, src_ip={bind_source_ip:?}): {e}"
+            );
             return;
         }
     };
     let dst = std::net::SocketAddrV4::new(dst_ip, dst_port);
     if let Err(e) = sock.send_to(&payload, dst).await {
-        tracing::warn!("UDP relay send_to {dst} failed (if_index={bind_if_index:?}): {e}");
+        tracing::warn!(
+            "UDP relay send_to {dst} failed (if_index={bind_if_index:?}, src_ip={bind_source_ip:?}): {e}"
+        );
         return;
     }
     let mut buf = vec![0u8; 4096];
@@ -1484,7 +1542,7 @@ async fn relay_udp_packet(
                 src_port,
                 &buf[..n],
             );
-            let _ = tx_back.send(reply_pkt).await;
+            let _ = tx_back.try_send(reply_pkt);
         }
     }
 }
@@ -1868,13 +1926,19 @@ async fn proxy_http1_and_log<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
 
-                // Connect upstream via anti-loop TCP (proxy chain or IP_UNICAST_IF -> singbox_tun / physical NIC)
+                // Connect upstream via anti-loop TCP (proxy chain or source-IP + IP_UNICAST_IF -> upstream TUN / physical NIC)
+                let bind_src_ip = plan
+                    .next_hop_for_direct
+                    .source_ipv4
+                    .as_deref()
+                    .and_then(|s| s.parse::<Ipv4Addr>().ok());
                 let t_dial = Instant::now();
-                let tcp_stream = match connect_anti_loop_tcp_with_domain(
+                let tcp_stream = match connect_anti_loop_tcp_egress(
                     dst_ip,
                     port,
                     Some(host),
                     bind_if_index,
+                    bind_src_ip,
                     proxy_url,
                 )
                 .await

@@ -168,7 +168,7 @@ fn test_proxy_unreachable_falls_back_to_singbox_tun_and_never_uses_loopback_ifin
         NetworkInterfaceInfo {
             name: "singbox_tun".to_string(),
             if_index: 14,
-            kind: InterfaceKind::SingBoxTun,
+            kind: InterfaceKind::UpstreamTun,
             ipv4: "172.18.0.1".to_string(),
             prefix_len: 30,
             metric: 10,
@@ -183,27 +183,130 @@ fn test_proxy_unreachable_falls_back_to_singbox_tun_and_never_uses_loopback_ifin
         },
     ];
 
-    // When 127.0.0.1:7890 is unreachable (proxy_reachable = false) and singbox_tun uses 0.0.0.0/0,
-    // route planner MUST choose equal-prefix 0.0.0.0/0 (metric=1) + singbox_tun (if_index=14) so IP_UNICAST_IF works!
+    // When proxy is unreachable and upstream TUN uses 0.0.0.0/0, route planner MUST KEEP
+    // `/2` split routes (NEVER inject 0.0.0.0/0!) and bind next-hop to upstream_tun with both
+    // if_index AND source_ipv4 so Windows Strong Host Send avoids looping without mutating foreign NICs.
     let (_llm, plan) = compute_route_plan_with_proxy_status(&cfg, &ifaces, false);
     assert_eq!(plan.sing_box_interface.as_deref(), Some("singbox_tun"));
     assert_eq!(plan.sing_box_if_index, Some(14));
     assert_eq!(plan.physical_interface.as_deref(), Some("WLAN"));
     assert_eq!(plan.physical_if_index, Some(8));
-    assert_eq!(plan.next_hop_for_direct.kind, "sing_box_tun");
+    assert_eq!(plan.next_hop_for_direct.kind, "upstream_tun");
     assert_eq!(plan.next_hop_for_direct.if_index, Some(14));
+    assert_eq!(
+        plan.next_hop_for_direct.source_ipv4.as_deref(),
+        Some("172.18.0.1")
+    );
     assert_ne!(plan.next_hop_for_direct.if_index, Some(1));
     assert_eq!(plan.next_hop_for_anti_loop.if_index, Some(8));
+    assert_eq!(
+        plan.next_hop_for_anti_loop.source_ipv4.as_deref(),
+        Some("192.168.31.17")
+    );
     assert!(plan.priority_verified);
     assert_eq!(plan.llm_tun_metric, 1);
-    assert_eq!(plan.installed_routes.len(), 1);
-    assert_eq!(plan.installed_routes[0].destination_cidr, "0.0.0.0/0");
+    assert_eq!(plan.installed_routes.len(), 4);
+    assert!(plan.installed_routes.iter().all(|r| r.prefix_len == 2));
+    assert!(plan
+        .installed_routes
+        .iter()
+        .all(|r| r.destination_cidr != "0.0.0.0/0"));
 
-    // Even when proxy_reachable = true, fallback if_index MUST be 14 (singbox_tun), NEVER Loopback 1
+    // Even when proxy_reachable = true, fallback if_index/source_ipv4 MUST be 14 / 172.18.0.1, NEVER Loopback 1
     let (_llm2, plan2) = compute_route_plan_with_proxy_status(&cfg, &ifaces, true);
     assert_eq!(plan2.next_hop_for_direct.kind, "proxy_chain");
     assert_eq!(plan2.next_hop_for_direct.if_index, Some(14));
     assert_eq!(plan2.next_hop_for_direct.fallback_if_index, Some(14));
+    assert_eq!(
+        plan2.next_hop_for_direct.fallback_source_ipv4.as_deref(),
+        Some("172.18.0.1")
+    );
+}
+
+#[test]
+fn test_decoupled_from_sing_tun_with_generic_vpn_and_no_vpn() {
+    let cfg = llm_gateway::db::models::TunConfig::default();
+
+    // 1. Generic non-sing-box VPN adapter named `CorporateWG` owning 0.0.0.0/0
+    let generic_vpn = vec![
+        NetworkInterfaceInfo {
+            name: "Ethernet".to_string(),
+            if_index: 4,
+            kind: InterfaceKind::PhysicalNic,
+            ipv4: "192.168.31.2".to_string(),
+            prefix_len: 24,
+            metric: 25,
+            routes: vec![VirtualRouteEntry {
+                destination_cidr: "0.0.0.0/0".to_string(),
+                prefix_len: 0,
+                gateway: "192.168.31.1".to_string(),
+                interface_name: "Ethernet".to_string(),
+                if_index: 4,
+                metric: 25,
+            }],
+        },
+        NetworkInterfaceInfo {
+            name: "CorporateWG".to_string(),
+            if_index: 42,
+            kind: InterfaceKind::UpstreamTun,
+            ipv4: "10.99.0.2".to_string(),
+            prefix_len: 32,
+            metric: 5,
+            routes: vec![VirtualRouteEntry {
+                destination_cidr: "0.0.0.0/0".to_string(),
+                prefix_len: 0,
+                gateway: "10.99.0.1".to_string(),
+                interface_name: "CorporateWG".to_string(),
+                if_index: 42,
+                metric: 5,
+            }],
+        },
+    ];
+    let (_llm, plan_wg) = compute_route_plan_with_proxy_status(&cfg, &generic_vpn, false);
+    assert!(plan_wg.priority_verified);
+    assert_eq!(plan_wg.next_hop_for_direct.kind, "upstream_tun");
+    assert_eq!(plan_wg.next_hop_for_direct.interface_name.as_deref(), Some("CorporateWG"));
+    assert_eq!(plan_wg.next_hop_for_direct.if_index, Some(42));
+    assert_eq!(plan_wg.next_hop_for_direct.source_ipv4.as_deref(), Some("10.99.0.2"));
+    assert_eq!(plan_wg.installed_routes.len(), 4);
+    assert!(plan_wg.installed_routes.iter().all(|r| r.prefix_len == 2));
+
+    // 2. Pure physical NIC with ZERO VPN TUN adapters and ZERO local proxy
+    let physical_only = vec![generic_vpn[0].clone()];
+    let (_llm2, plan_phys) = compute_route_plan_with_proxy_status(&cfg, &physical_only, false);
+    assert!(plan_phys.priority_verified);
+    assert!(!plan_phys.sing_box_detected);
+    assert_eq!(plan_phys.next_hop_for_direct.kind, "physical_nic");
+    assert_eq!(plan_phys.next_hop_for_direct.interface_name.as_deref(), Some("Ethernet"));
+    assert_eq!(plan_phys.next_hop_for_direct.if_index, Some(4));
+    assert_eq!(plan_phys.next_hop_for_direct.source_ipv4.as_deref(), Some("192.168.31.2"));
+
+    // 3. Legacy JSON alias `sing_box_tun` deserializes cleanly into `InterfaceKind::UpstreamTun`
+    let parsed: InterfaceKind = serde_json::from_str("\"sing_box_tun\"").unwrap();
+    assert_eq!(parsed, InterfaceKind::UpstreamTun);
+    let parsed_new: InterfaceKind = serde_json::from_str("\"upstream_tun\"").unwrap();
+    assert_eq!(parsed_new, InterfaceKind::UpstreamTun);
+}
+
+#[test]
+fn test_probe_proxy_rejects_clash_rest_api_listener() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use llm_gateway::tun::win_host::probe_proxy_reachable;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"hello\":\"clash\"}",
+            );
+        }
+    });
+    assert!(!probe_proxy_reachable(&format!("http://{addr}")));
+    let _ = handle.join();
 }
 
 #[test]
@@ -1102,7 +1205,9 @@ fn test_rollback_journal_roundtrip_and_poisoned_state_recovery() {
     let jpath = dir.path().join("tun_rollback_state.json");
     let journal = TunRollbackJournal {
         interface_name: "llm-gw-tun".to_string(),
-        installed_routes: vec![("0.0.0.0/0".to_string(), "172.29.0.2".to_string())],
+        llm_if_index: Some(68),
+        installed_routes: vec![("0.0.0.0/2".to_string(), "172.29.0.2".to_string())],
+        temporarily_disabled_forwarding_if_index: Some(31),
         sing_box_if_index: Some(31),
         sing_box_interface_name: Some("singbox_tun".to_string()),
         sing_box_gateway: Some("172.18.0.2".to_string()),

@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/target_stage/
 **/*.rs.bk
 *.pdb
 
